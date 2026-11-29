@@ -70,8 +70,4 @@ std::vector<double> firwin_bandpass(int numtaps, double lo_hz, double hi_hz, dou
     return firwin_band(numtaps, left, right, 0.5 * (left + right));
 }
 
-std::vector<double> firwin_lowpass(int numtaps, double cutoff_hz, double fs) {
-    return firwin_band(numtaps, 0.0, cutoff_hz / (0.5 * fs), 0.0);
-}
-
 }  // namespace solo::dsp

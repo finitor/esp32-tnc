@@ -89,8 +89,6 @@ public:
 
     void command(std::string_view line, std::string_view peer = {});
     void client_gone();
-    // Operator abort: false (and nothing sent) when no session is under way.
-    bool abort_session();
     void data_in(arq::ByteView data);
     void after_step(bool ptt);
     // KISS from the station: a data frame for `port` (ack: an ACKMODE id), or a KISS command. Without a broadcast

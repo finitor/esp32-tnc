@@ -353,20 +353,6 @@ void SoloHost::finish_limbo() {
                       std::to_string(split) + " " + std::to_string(l.t) + " UNKNOWN");
 }
 
-bool SoloHost::abort_session() {
-    const auto s = backend.state();
-    if (s != SessionState::CONNECTING && s != SessionState::CONNECTED && s != SessionState::DISCONNECTING) {
-        return false;
-    }
-    finish_limbo();
-    clean_dropped_ = 0;
-    backend.abort();
-    up_ = false;
-    out_cmd.emplace_back(data2g ? "DISCONNECTED ABORT" : "DISCONNECTED");
-    if (listening) backend.listen(true);
-    return true;
-}
-
 void SoloHost::data_in(arq::ByteView data) {
     if (data2g && !up_) {
         // DATA2G ON: drop pre-CONNECTED bytes so offsets start at CONNECTED
