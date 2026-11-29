@@ -9,3 +9,4 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     -fno-fast-math -ffp-contract=off
     "-DDATA2G_VERSION=\"0.5.3\""
 )
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=panic_print_char")

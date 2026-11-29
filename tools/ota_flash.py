@@ -114,6 +114,19 @@ def main():
     if action == "stats":
         for name, ip in targets:
             cmd_stats(name, ip)
+    elif action == "panic":
+        for name, ip in targets:
+            with socket.create_connection((ip, MAINT_PORT), timeout=5) as s:
+                s.settimeout(5)
+                s.sendall(b"panic\n")
+                chunks = []
+                while True:
+                    d = s.recv(4096)
+                    if not d:
+                        break
+                    chunks.append(d)
+            print(f"=== Board {name} ({ip}) PANIC LOG ===")
+            print(b"".join(chunks).decode("utf-8", errors="replace").rstrip())
     elif action == "noise":
         if len(sys.argv) < 4:
             print("usage: ota_flash.py noise <A|B|both|ip> <dB|off>", file=sys.stderr)

@@ -76,6 +76,26 @@ constexpr std::uint32_t CRASH_MAGIC = 0xC0DEF00Du;
 RTC_NOINIT_ATTR std::uint32_t g_crash_magic;
 RTC_NOINIT_ATTR char g_crash_msg[128];
 
+constexpr std::uint32_t PANIC_LOG_MAGIC = 0xDEAD5010u;
+constexpr std::uint32_t PANIC_LOG_CAP = 2048;
+RTC_NOINIT_ATTR std::uint32_t g_panic_magic;
+RTC_NOINIT_ATTR std::uint32_t g_panic_len;
+RTC_NOINIT_ATTR char g_panic_log[PANIC_LOG_CAP];
+char g_prev_panic_log[PANIC_LOG_CAP] = "no panic captured\n";
+
+extern "C" void __real_panic_print_char(const char c);
+extern "C" void IRAM_ATTR __wrap_panic_print_char(const char c) {
+    if (g_panic_magic != PANIC_LOG_MAGIC) {
+        g_panic_magic = PANIC_LOG_MAGIC;
+        g_panic_len = 0;
+    }
+    if (g_panic_len < PANIC_LOG_CAP - 1) {
+        g_panic_log[g_panic_len++] = c;
+        g_panic_log[g_panic_len] = '\0';
+    }
+    __real_panic_print_char(c);
+}
+
 // the engine task's timing since the last stats line (core 1 writes, the stats task reads and resets): steps, the
 // longest engine_step_available call, time busy
 std::atomic<std::uint32_t> g_steps{0}, g_worst_us{0}, g_late{0};
@@ -383,6 +403,11 @@ void maint_task(void*) {
             close(c);
             continue;
         }
+        if (n > 0 && std::strncmp(buf, "panic", 5) == 0) {
+            send(c, g_prev_panic_log, std::strlen(g_prev_panic_log), 0);
+            close(c);
+            continue;
+        }
         if (n > 0 && std::strncmp(buf, "noise", 5) == 0) {
             char reply[64];
             const char* arg = buf + 5;
@@ -400,7 +425,7 @@ void maint_task(void*) {
             close(c);
             continue;
         }
-        send(c, "commands: stats, ota <bytes>, noise <dB>|off, download\n", 55, 0);
+        send(c, "commands: stats, panic, ota <bytes>, noise <dB>|off, download\n", 62, 0);
         close(c);
     }
 }
@@ -480,7 +505,16 @@ TaskHandle_t start_task(TaskFunction_t fn, const char* name, std::uint32_t stack
 }
 
 extern "C" void app_main() {
-    if (esp_reset_reason() == ESP_RST_POWERON) g_crash_magic = 0;
+    if (esp_reset_reason() == ESP_RST_POWERON) {
+        g_crash_magic = 0;
+        g_panic_magic = 0;
+        g_panic_len = 0;
+    } else if (g_panic_magic == PANIC_LOG_MAGIC && g_panic_len > 0 && g_panic_len < PANIC_LOG_CAP) {
+        std::memcpy(g_prev_panic_log, g_panic_log, g_panic_len);
+        g_prev_panic_log[g_panic_len] = '\0';
+        g_panic_magic = 0;
+        g_panic_len = 0;
+    }
     ESP_LOGI(TAG, "start: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     // The big internal blocks first, before USB and Wi-Fi split internal RAM up: TX conditioning's FFT work buffer
     // (64 KB; taken later it fell to PSRAM and a 0.5 s chunk took 525-600 ms to condition, longer than it airs,
