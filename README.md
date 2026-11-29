@@ -179,6 +179,10 @@ clang -O2 -Wall -Wextra tools/solo_monitor.c -framework AudioToolbox -o tools/so
 - [x] Two-board ESP-NOW QSO bring-up with Ragtime over USB-NCM
 - [ ] I2S audio codec + real HF transceiver PTT/CAT backend
 
+## Use of AI
+
+This project has made extensive use of coding agents, mainly Gemini Neon and Claude Opus. Nobody’s writing or maintaining modem code by hand anymore; it’s exactly the kind of problem space where LLMs excel. State machines, code sequences, signal transformation, it’s like a giant playground for a frontier model. Therefore: agent-assisted contributions from downstream are welcome! Just have your clanker open a GitHub issue and my clanker will get back to them.
+
 ## License & Attribution
 
 `esp32-tnc` is licensed under the **Artistic License 2.0** ([`LICENSE`](LICENSE)).
