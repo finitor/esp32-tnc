@@ -140,7 +140,7 @@ tier1::MultiKeyResult to_multi(const t1f::Result& r) {
 }
 // Paced tier-1 (the engine's T1Job): units of t1f::Scan a tick, and how long a finished scan's result waits for its
 // call site to ask again. A whole search took up to 389 ms in one step on the S3 (2026-11-28, s3a_5_stream).
-constexpr int T1_UNITS = 3;
+constexpr int T1_UNITS = 1;
 constexpr double T1_KEEP_S = 1.0;
 
 // The port's GF(M) LDPC graph per code (built once), and the paced decode's budget.

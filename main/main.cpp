@@ -573,7 +573,7 @@ extern "C" void app_main() {
     sff::tx_reserve(TX_COND_SAMPLES);
     void* rings_mem = heap_caps_malloc(sizeof(solo::esp32::AudioRings), MALLOC_CAP_SPIRAM);
     g_rings = new (rings_mem) solo::esp32::AudioRings();
-    g_h_modem = start_task(modem_task, "modem", 64 * 1024, 20, 1);
+    g_h_modem = start_task(modem_task, "modem", 28 * 1024, 20, 1);
     ESP_LOGI(TAG, "after TX reserve and the engine task: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     ESP_ERROR_CHECK(host_net_ncm_start(0));  // also the netif layer and the default event loop, which Wi-Fi needs
     ESP_LOGI(TAG, "after NCM: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
