@@ -176,5 +176,5 @@ clang -O2 -Wall -Wextra tools/solo_monitor.c -framework AudioToolbox -o tools/so
 - [x] Float32 `SoloEngineF` running full continuing sessions on ESP32-S3 hardware
 - [x] Decoupled 10 ms real-time audio tick + lagging engine task with lock-free SPSC rings
 - [x] USB CDC-NCM + VARA/Data2G/KISS/`rigctld` + `:8302` live audio monitor verified on ESP32-S3 hardware
-- [ ] Two-board ESP-NOW QSO bring-up with Ragtime over USB-NCM
+- [x] Two-board ESP-NOW QSO bring-up with Ragtime over USB-NCM
 - [ ] I2S audio codec + real HF transceiver PTT/CAT backend
