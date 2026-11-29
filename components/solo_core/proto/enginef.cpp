@@ -1280,6 +1280,16 @@ public:
             if (!scfde_det_ || scfde_band_ != want_band) {
                 scfde_band_ = want_band;
                 scfde_det_ = make_scfde_detector(want_band, det_cfo);
+                scfde_det_dirty_ = false;
+                scfde_pending_.clear();
+                scfde_wait_end_.clear();
+                pending_scfde_decs_.clear();
+                scfde_active_end_ = 0;
+            } else if (scfde_det_dirty_) {
+                // Reuse the existing StreamDetectorF via reset() instead of freeing and re-allocating its
+                // ~2 MB z_mf_ring in PSRAM and rebuilding LDPC graphs (~380 ms) on every turnaround.
+                scfde_det_->reset(det_cfo);
+                scfde_det_dirty_ = false;
                 scfde_pending_.clear();
                 scfde_wait_end_.clear();
                 pending_scfde_decs_.clear();
@@ -2296,8 +2306,9 @@ private:
         data_ack_miss_.reset();
         resync_due_ = false;
         conn_ack_cfo_idx_ = 0;
-        scfde_det_.reset();
-        scfde_band_.clear();
+        // Keep scfde_det_ allocated and mark dirty for reset() on next use: destroying and
+        // recreating its 2 MB PSRAM z_mf_ring on every turnaround caused bad_alloc panics + 380 ms stalls.
+        scfde_det_dirty_ = true;
         scfde_pending_.clear();
         scfde_wait_end_.clear();
         pending_scfde_decs_.clear();
@@ -3953,6 +3964,7 @@ private:
     bool resync_due_ = false;
     std::unique_ptr<sff::StreamDetectorF> scfde_det_;  // the port's float detector (proto/scfdef)
     std::string scfde_band_;
+    bool scfde_det_dirty_ = false;
     struct PendingScfdeDecode {
         sff::Job job;
         bool for_bcast = false;

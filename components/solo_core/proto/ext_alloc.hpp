@@ -64,7 +64,7 @@ using ext_vector = std::vector<T, ExtAlloc<T>>;
 // The internal RAM an internal-preferring buffer must leave free (bytes): the rest of the system's share.
 // With static Wi-Fi TX/RX buffers + TRY_ALLOCATE_WIFI_LWIP, 32 KB leaves ample headroom while allowing
 // tier1f's 10 KB kernel and cpmfind's 10 KB scratch to stay in internal SRAM (Q13).
-inline constexpr std::size_t INT_FLOOR = 32 * 1024;
+inline constexpr std::size_t INT_FLOOR = 40 * 1024;
 
 template <typename T>
 struct IntAlloc {
