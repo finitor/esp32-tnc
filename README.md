@@ -151,7 +151,7 @@ Each board derives a stable private subnet from its factory eFuse MAC (`192.168.
 
 ## Connecting a Host Client
 
-Point any VARA-compatible client (such as Ragtime) at the board's USB-NCM IP:
+Point any VARA- or Data2G-compatible client at the board’s USB-NCM IP:
 
 | Port | Protocol | Purpose |
 |---|---|---|
@@ -160,6 +160,8 @@ Point any VARA-compatible client (such as Ragtime) at the board's USB-NCM IP:
 | `8100` | KISS TNC | Group broadcasts (with ACKMODE) |
 | `4532` | Hamlib `rigctld` | Virtual dial frequency, mode, and read-only PTT status |
 | `8302` | Raw PCM (read-only) | Live 8 kHz signed 16-bit LE mono monitor (TX + RX) |
+
+`esp32-tnc` has been tested with [Ragtime](https://github.com/baitisj/ragtime), a revolutionary ham radio chat client that uses the TNC’s Data2G extended command set support for connections, broadcasts, and file transfers.
 
 ## Listening to Live Modem Audio on macOS
 
