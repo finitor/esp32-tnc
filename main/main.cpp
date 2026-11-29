@@ -274,6 +274,20 @@ void handle_ota(int c, std::size_t total) {
     esp_restart();
 }
 
+const char* reset_reason_str(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON: return "POWERON";
+        case ESP_RST_SW: return "SW";
+        case ESP_RST_PANIC: return "PANIC";
+        case ESP_RST_INT_WDT: return "INT_WDT";
+        case ESP_RST_TASK_WDT: return "TASK_WDT";
+        case ESP_RST_WDT: return "WDT";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";
+        case ESP_RST_USB: return "USB";
+        default: return "OTHER";
+    }
+}
+
 void handle_stats(int c) {
     const esp_partition_t* run = esp_ota_get_running_partition();
     const esp_app_desc_t* app = esp_app_get_description();
@@ -290,7 +304,7 @@ void handle_stats(int c) {
     char out[1280];
     const int m = std::snprintf(
         out, sizeof out,
-        "app: %s %s (%s %s) partition=%s uptime=%.1fs\n"
+        "app: %s %s (%s %s) partition=%s rst=%s uptime=%.1fs\n"
         "%s\n"
         "heap: internal free %u (lowest %u), largest %u; PSRAM free %u\n"
         "link: peer %s rssi %d dBm, sent %" PRIu32 " (failed %" PRIu32 "), rx %" PRIu32 ", lost %" PRIu32
@@ -298,7 +312,7 @@ void handle_stats(int c) {
         "link sends: no_tx_buf %" PRIu32 ", other %" PRIu32 " (last %s), no_ack %" PRIu32 ", q_full %" PRIu32 "\n"
         "%s%s",
         app->project_name, app->version, app->date, app->time, run ? run->label : "?",
-        esp_timer_get_time() / 1e6, eng,
+        reset_reason_str(esp_reset_reason()), esp_timer_get_time() / 1e6, eng,
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
