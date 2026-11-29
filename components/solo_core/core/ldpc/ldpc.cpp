@@ -11,7 +11,6 @@
 #include <string>
 #include <type_traits>
 
-#include "util/cancel.hpp"
 #include "util/simd.hpp"
 
 #ifdef __clang__
@@ -383,11 +382,9 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
     std::vector<std::uint8_t> ok(B, 0);
     const auto phi_fn = exact_phi.load(std::memory_order_relaxed) ? phi_all : phi_all_fast;
     for (int it = 0; it < iters; ++it) {
-        cancel::check();
         const bool bp = alpha.empty();
         const float a = bp ? 0.0f : alpha.size() == 1 ? alpha[0] : alpha[static_cast<std::size_t>(it)];
         for (std::size_t b = 0; b < B; ++b) {
-            cancel::check();
             thread_local Scratch w;
             w.m.resize(E);
             w.mag.resize(E);
