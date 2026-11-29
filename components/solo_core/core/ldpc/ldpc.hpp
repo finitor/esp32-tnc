@@ -29,19 +29,15 @@ public:
 
     int z, kb, k, n, mb;  // mb: base rows kept for n
 
-    int full_rows() const { return table_->rows; }
     int full_cols() const { return table_->cols; }
     int shift(int r, int c) const { return table_->shift[r * table_->cols + c]; }  // full base, -1 = zero
     int n_cols() const { return (kb + mb) * z; }
     const std::vector<int>& sent() const { return sent_; }  // transmitted columns, in order
     // The same code with more base rows: n transmitted bits (0: all).
     Code mother(int n = 0) const;
-    // (check, variable) for every 1 in H, in QCLDPC.edges order.
-    std::pair<std::vector<int>, std::vector<int>> edges() const;
 
     Mat<std::uint8_t> encode(const Mat<std::uint8_t>& bits) const;       // (B, k) -> (B, n)
     Mat<std::uint8_t> encode_full(const Mat<std::uint8_t>& bits) const;  // (B, k) -> (B, n_cols)
-    std::vector<std::uint8_t> syndrome_ok(const Mat<std::uint8_t>& full) const;  // (B, n_cols) -> (B,)
 
 private:
     struct CoreInv;
@@ -50,14 +46,6 @@ private:
     std::shared_ptr<CoreInv> core_;  // computed on first encode, shared with mother()
 };
 
-// ldpc._phi, -log(tanh(clip(x, 1e-7, 30) / 2)) in float32, in place.
-void phi(std::span<float> v);
-
-// Decoders use a single-precision phi by default: 1.6x faster, the same frame
-// error rate. Exact uses phi() and matches the Python reference bit for bit
-// (tests, paired native/Python runs); DATA2G_EXACT_PHI in the environment
-// starts it on. Takes effect from the next decode; returns the old setting.
-bool set_exact_phi(bool exact);
 
 // Throws std::out_of_range if there is no shift table for the layout.
 Code qc_code(int k, int n, int bg = 0);

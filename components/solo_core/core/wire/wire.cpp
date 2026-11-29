@@ -82,19 +82,6 @@ int find_char(std::string_view alphabet, char ch) {
 
 }  // namespace
 
-std::uint8_t pack_mode6(int band, int index) {
-    if (band < 0 || band >= 4 || index < 0 || index >= 16) {
-        throw std::invalid_argument("mode6 out of range");
-    }
-    return static_cast<std::uint8_t>((band << 4) | index);
-}
-
-std::pair<int, int> unpack_mode6(int mode6) {
-    if (mode6 < 0 || mode6 >= 64) {
-        throw std::invalid_argument("mode6 out of range");
-    }
-    return {(mode6 >> 4) & 3, mode6 & 0xF};
-}
 
 std::optional<std::string_view> mode6_to_name(int mode6) {
     for (const auto& e : MODE_TABLE) {
@@ -345,12 +332,6 @@ std::uint16_t pack_data_ack(int cum, int mode6) {
     return static_cast<std::uint16_t>((RTYPE_DATA_ACK << 10) | ((cum & 0xF) << 6) | mode6);
 }
 
-std::uint16_t pack_data_nack(int cw_mask, int mode6) {
-    if (cw_mask < 0 || cw_mask >= 16 || mode6 < 0 || mode6 >= 64) {
-        throw std::invalid_argument("DATA_NACK field out of range");
-    }
-    return static_cast<std::uint16_t>((RTYPE_DATA_NACK << 10) | (cw_mask << 6) | mode6);
-}
 
 std::uint16_t pack_session_ctl(int subop, int arg) {
     if (subop < 0 || subop >= 8 || arg < 0 || arg >= 128) {

@@ -35,7 +35,6 @@ class TailBitingTrellis12 {
 public:
     explicit TailBitingTrellis12(std::uint32_t key);
 
-    std::uint32_t key() const { return key_; }
     std::array<int, L> encode_tones(int msg) const;
 
 private:
