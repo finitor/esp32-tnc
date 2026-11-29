@@ -21,26 +21,6 @@
 
 namespace sff {
 
-// cpm::detect (front sync rows) on the tracker's rows over x's samples [a, b) (x from stream sample x0), then the
-// fine timing / CFO stage. Start relative to x. With keep = [lo, hi), the fine stage is skipped (the coarse
-// detection returned) when its start can't land in [lo, hi): the fine stage moves it by T/8 at most, and find_f drops
-// a start outside its range, so its results don't change (the station loop's search ran the fine stage on most
-// calls in noise for a start it then dropped: 2026-11-28).
-solo::cpm::Detection detect_f(const solo::cpm::Grid& g, const c1f::Tracker& tr, std::span<const float> x,
-                                std::int64_t x0, std::int64_t a, std::int64_t b, double floor,
-                                std::optional<std::pair<std::int64_t, std::int64_t>> keep = std::nullopt);
-
-solo::cpm::Header read_header_f(const solo::cpm::Grid& g, std::span<const float> x, std::int64_t s0, double cfo,
-                                  int copies);
-solo::cpm::Header coh_read_header_f(const solo::cpm::Grid& g, std::span<const float> x, std::int64_t s0,
-                                      double cfo, int copies);
-
-// cpm::find(g, x, nullopt, 35.0, true, lo, hi, wait, &track, x0) as the engine calls it; positions relative to x.
-std::optional<solo::cpm::Lock> find_f(const solo::cpm::Grid& g, const c1f::Tracker& tr, std::span<const float> x,
-                                        std::int64_t x0, std::int64_t lo, std::int64_t hi, bool wait);
-// cpm::late_lock: a waiting candidate's lock from both header copies.
-std::optional<solo::cpm::Lock> late_lock_f(const solo::cpm::Grid& g, std::span<const float> x,
-                                             const solo::cpm::Lock& cand);
 
 struct HeaderCand;
 // The coarse detection's per-(q, phase) bests, filled a timing phase at a time.
@@ -108,9 +88,6 @@ public:
     void set_fine_points(int n) { fine_points_ = n; }  // fine-stage points a step (default: all at once)
     void set_read_budget(int rows, int cands) { read_rows_ = rows, read_cands_ = cands; }  // header reads, a step
     bool step(std::span<const float> x);  // true once done
-    bool done() const { return done_; }
-    int stage() const { return static_cast<int>(stage_); }  // the next step's: 0 detect (coarse), 1 read, 2 coherent
-                                                            // read, 3 detect's fine stage
     const std::optional<solo::cpm::Lock>& result() const { return out_; }
 
 private:

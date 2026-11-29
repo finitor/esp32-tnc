@@ -11,11 +11,8 @@
 
 namespace c1f {
 
-Prof prof;
 void* (*big_alloc)(std::size_t) = std::malloc;
 void (*big_free)(void*) = std::free;
-static std::uint64_t zero_ticks() { return 0; }
-std::uint64_t (*now_ticks)() = zero_ticks;
 
 namespace {
 
@@ -167,11 +164,8 @@ std::vector<float> bit_llrs(const GridP& g, const float* E, std::size_t rows, st
 void bins_energy(const GridP& g, std::span<const float> x, std::int64_t start, int n_sym, double cfo, float* E) {
     const int T = g.T, m = g.m;
     static float buf[320];  // static: internal RAM on the S3; single-threaded prototype; T <= 320
-    auto tk = now_ticks();
     float c[32];
     for (int k = 0; k < m; ++k) c[k] = static_cast<float>(2 * std::cos(2 * PI * (g.f0 + cfo + k * g.rate) / g.fs));
-    prof.f_kernel += now_ticks() - tk;
-    tk = now_ticks();
     const std::int64_t len = static_cast<std::int64_t>(x.size());
     for (int r = 0; r < n_sym; ++r) {
         const std::int64_t s0 = start + static_cast<std::int64_t>(r) * T;
@@ -198,7 +192,6 @@ void bins_energy(const GridP& g, std::span<const float> x, std::int64_t start, i
             e[3] = a3 * a3 + b3 * b3 - c3 * a3 * b3;
         }
     }
-    prof.f_corr += now_ticks() - tk;
 }
 
 }  // namespace
@@ -241,7 +234,6 @@ void Tracker::reset() {
 }
 
 void Tracker::feed(std::span<const float> x, std::int64_t x0) {
-    const auto t0 = now_ticks();
     const int W = 4 * nb_;
     const std::int64_t end = x0 + static_cast<std::int64_t>(x.size());
     const Roots& R = roots();
@@ -305,11 +297,6 @@ void Tracker::feed(std::span<const float> x, std::int64_t x0) {
         }
         ++next_sb_;
     }
-    prof.feed += now_ticks() - t0;
-}
-
-void Tracker::drop_before(std::int64_t s) {
-    while (n_ > 0 && b0_ * SB_ < s) --n_, ++b0_;
 }
 
 const float* Tracker::row(std::int64_t b) const {
@@ -321,14 +308,12 @@ const float* Tracker::row(std::int64_t b) const {
 ReceiveScan::ReceiveScan(const GridP& g, const Tracker& tr, std::span<const float> x, std::int64_t x0,
                          std::int64_t lo_abs, std::int64_t hi_abs)
     : g_(&g), tr_(&tr), x0_(x0) {
-    auto t0 = now_ticks();
     const std::int64_t T = g.T, SB = T / 4;
     total_ = static_cast<std::int64_t>(N_SYNC + g.n_data) * T;
     const std::int64_t x_end = x0 + static_cast<std::int64_t>(x.size());
     lo_abs = std::max(lo_abs, x0);
     hi_abs = std::min(hi_abs, x_end - total_ + 1);
     if (hi_abs <= lo_abs) {
-        prof.search += now_ticks() - t0;
         done_ = true;
         return;
     }
@@ -366,7 +351,6 @@ ReceiveScan::ReceiveScan(const GridP& g, const Tracker& tr, std::span<const floa
         }
     }
     out_.share = best, out_.start = best_s, out_.cfo = best_f;
-    prof.search += now_ticks() - t0;
     done_ = true;
     if (best < g.pregate_num / nb) return;
     rel_ = best_s - x0;
@@ -388,40 +372,27 @@ ReceiveScan::ReceiveScan(const GridP& g, const Tracker& tr, std::span<const floa
 bool ReceiveScan::step(std::span<const float> x) {
     if (done_) return true;
     const auto& g = *g_;
-    const auto t0 = now_ticks();
     // finish_receive: 3-CFO fine sync on tone LLRs, then the data symbols' bit LLRs
     if (pass_ < 3) {
         const double fs_ = g.rate / 16.0;
         const double df = pass_ == 0 ? -fs_ : pass_ == 1 ? 0.0 : fs_;
         const double f_try = out_.cfo + df;
         bins_energy(g, x, rel_, N_SYNC, f_try, E_.data());
-        const auto tl = now_ticks();
         tone_llr(g, E_.data(), N_SYNC, static_cast<std::size_t>(g.m), scratch_);
-        prof.f_llr += now_ticks() - tl;
         float sc = 0;
         for (int j = 0; j < N_SYNC; ++j) sc += E_[static_cast<std::size_t>(j * g.m + g.sync[static_cast<std::size_t>(j)])];
         if (sc > best_fine_) best_fine_ = sc, best_cfo_ = f_try;
         ++pass_;
     } else {
         bins_energy(g, x, rel_ + N_SYNC * g.T, g.n_data, best_cfo_, E_.data());
-        const auto tb = now_ticks();
         out_.bit_llrs = bit_llrs(g, E_.data(), static_cast<std::size_t>(g.n_data), scratch_);
-        prof.f_bits += now_ticks() - tb;
         out_.fine_score = best_fine_, out_.fine_cfo = best_cfo_;
         tr_->last = out_, tr_->has_last = true;
         done_ = true;
         E_ = {};
         scratch_ = {};
     }
-    prof.fine += now_ticks() - t0;
     return done_;
-}
-
-Detection receive_tracked(const GridP& g, const Tracker& tr, std::span<const float> x, std::int64_t x0,
-                          std::int64_t lo_abs, std::int64_t hi_abs) {
-    ReceiveScan r(g, tr, x, x0, lo_abs, hi_abs);
-    while (!r.step(x)) {}
-    return r.result();
 }
 
 }  // namespace c1f

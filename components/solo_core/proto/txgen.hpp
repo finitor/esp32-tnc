@@ -18,6 +18,7 @@
 
 #include "codes/codes.hpp"
 #include "cpm/cpm.hpp"
+#include <complex>
 #include "scfde/scfde.hpp"
 
 namespace sff {
@@ -67,24 +68,5 @@ std::vector<int> cpm_data_symbols(const solo::cpm::Spec& s, const std::vector<st
 std::vector<int> connect_symbols(std::span<const std::uint8_t> payload12, const solo::cpm::Grid& g);
 // The CONNECT code spec of grid g (connect.cpp's connect_spec; static, one per grid).
 const solo::codes::Spec& connect_code_spec(const solo::cpm::Grid& g);
-
-// The engine's streaming conditioning over a source: chunk() conditions the next 4000 samples (txcond, with 512 of
-// overlap each side) and returns the kept ones; done() once the source is all given.
-class TxStream {
-public:
-    enum class Kind { scfde, cpm };
-    TxStream(std::unique_ptr<TxSource> src, Kind kind, const solo::scfde::Spec* sc, const solo::cpm::Grid* g, int cap);
-    std::vector<float> chunk();
-    bool done() const { return pos_ >= src_->size(); }
-    std::size_t size() const { return src_->size(); }
-
-private:
-    std::unique_ptr<TxSource> src_;
-    Kind kind_;
-    const solo::scfde::Spec* sc_;
-    const solo::cpm::Grid* g_;
-    int cap_;
-    std::size_t pos_ = 0;
-};
 
 }  // namespace sff

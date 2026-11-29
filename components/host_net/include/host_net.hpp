@@ -47,7 +47,6 @@ public:
     std::uint16_t data_port() const { return bound_data_; }
     std::uint16_t kiss_port() const { return bound_kiss_; }
     std::uint16_t rig_port() const { return bound_rig_; }
-    std::uint16_t audio_port() const { return bound_audio_; }
 
 private:
     enum class Role : std::uint8_t { Cmd, Data, Kiss, Rig, Audio };

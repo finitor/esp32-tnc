@@ -19,8 +19,6 @@ inline constexpr std::uint8_t BAND_SC500 = 1;
 inline constexpr std::uint8_t BAND_CPM = 2;
 inline constexpr std::uint8_t BAND_TIER1 = 3;
 
-std::uint8_t pack_mode6(int band, int index);
-std::pair<int, int> unpack_mode6(int mode6);
 std::optional<std::string_view> mode6_to_name(int mode6);
 std::optional<std::uint8_t> name_to_mode6(std::string_view name);
 
@@ -65,7 +63,6 @@ struct ConnectFrame {
     bool caller_is_hash() const { return (flags & FLAG_CALLER_HASH) != 0; }
     bool callee_is_hash() const { return (flags & FLAG_CALLEE_HASH) != 0; }
     std::optional<std::string> caller_str() const { return unpack_call32(caller_u32, caller_is_hash()); }
-    std::optional<std::string> callee_str() const { return unpack_call32(callee_u32, callee_is_hash()); }
 
     std::uint32_t session_key() const;
     std::array<std::uint8_t, 12> pack() const;
@@ -103,7 +100,6 @@ inline constexpr std::array<double, 4> T_TURN_Q_SECONDS = {0.3, 0.5, 1.0, 1.5};
 
 std::uint16_t pack_connect_ack(int mode6, int cap_agreed, int t_turn_q);
 std::uint16_t pack_data_ack(int cum, int mode6);
-std::uint16_t pack_data_nack(int cw_mask, int mode6);
 std::uint16_t pack_session_ctl(int subop, int arg);
 std::uint16_t pack_connect_nak(int reason, int nonce);
 std::uint16_t pack_disc(int epoch, int reason = DISC_CLIENT);

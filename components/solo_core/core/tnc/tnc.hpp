@@ -28,9 +28,6 @@ inline bool kiss_is_data(int cmd, std::size_t payload_size) {
     return (cmd & 0x0F) == KISS_DATA || (((cmd & 0x0F) == 1 || (cmd & 0x0F) == 2) && payload_size > 1);
 }
 
-// tnc.refs_command: SETHARDWARE "REFS ON" / "REFS OFF" -> true / false; nullopt for anything else.
-// The payload splits on NUL/HT/LF/CR/space only; tokens upper-cased; exactly two count.
-std::optional<bool> refs_command(std::span<const std::uint8_t> payload);
 // A KISS frame: a data frame (command 0) for `data` on `port` by default.
 Bytes kiss_encode(std::span<const std::uint8_t> data, int port = 0, int cmd = KISS_DATA);
 

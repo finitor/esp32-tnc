@@ -574,13 +574,6 @@ bool RefineF::extend_order() {
     return oi_ < order_.size() || extend_order();
 }
 
-std::pair<std::int64_t, double> refine_f(const solo::cpm::Grid& g, std::span<const float> x, std::int64_t s0, double cfo,
-                                         const solo::cpm::Spec& spec, int n_data, bool dup) {
-    RefineF r(g, spec, n_data, dup, s0, cfo);
-    while (!r.step(x, 1 << 30)) {}
-    return r.result();
-}
-
 namespace {
 
 double logaddexp_d(double x, double y) {  // numpy's npy_logaddexp, as cpm.cpp's

@@ -1,23 +1,11 @@
-// ESP32-S3 port's copy of Solo's engine (native/core/solo/engine.{hpp,cpp} at b1a25ab, renamed sff::SoloEngineF), to
-// move onto the float ports a receive path at a time (ports/esp32/README.md, the engine port); mac/bench_engine runs
-// it against native's in a continuing session. Native's own header follows.
-//
-// Solo: one station's engine. Feed it 10 ms of receive audio at 8 kHz, get 10 ms of transmit audio
-// back; it runs the CONNECT, the data bursts and their acknowledgements, keepalives, and DISC.
-//
-// Two modes:
-// 1. Simulator mode (6-arg constructor): fixed payload one-shot exchange used by apps/solo_endpoint.cpp
-//    for 64 B / 1024 B channel benchmarks (wire v1; differs from v4 998b7415 on CONNECT version bits and
-//    connected()=false on close).
-// 2. Continuing-session mode (4-arg constructor): implements solo_host::SessionBackend for solo-host
-//    (behind app::StationModem) with unbounded streams (>64 KiB modular 16-bit offsets),
-//    CONNECTED_IDLE, either-side TX initiation, KEEPALIVE/KEEPALIVE_ACK, IDLE_CLOSE_S/LINK_LOST_S,
-//    DISC reason codes, CONNECT_NAK, PEER_RECONNECTED, set_tx_latency(), and burst-log hooks.
+// ESP32-S3 float32 Solo station engine (continuing-session host mode): implements
+// solo_host::SessionBackend and solo_host::BroadcastBackend. Feed it 10 ms of receive
+// audio at 8 kHz, get 10 ms of transmit audio back; it runs CONNECT, data bursts and
+// acknowledgements, keepalives, DISC, and broadcast.
 #pragma once
 
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -53,49 +41,20 @@ struct EScope {
     }
 };
 
-using namespace solo;  // the port copy reaches the native modules it hasn't replaced yet
-
+using namespace solo;
 
 class SoloEngineF final : public solo_host::SessionBackend, public solo_host::BroadcastBackend {
 public:
     static constexpr int BLOCK = 80;  // samples per step(): 10 ms at config::FS (8 kHz)
 
-    // Simulator mode (one-shot fixed-payload exchange, used by solo-endpoint).
-    SoloEngineF(int idx, std::string call, std::vector<std::uint8_t> payload, int cap, std::uint64_t seed, bool pep);
-
-    // Continuing-session host mode (used by SoloModem / tests).
     SoloEngineF(std::string call, int cap, std::uint64_t seed, bool pep = true);
-
     ~SoloEngineF() override;
-    SoloEngineF(SoloEngineF&&) noexcept;
-    SoloEngineF& operator=(SoloEngineF&&) noexcept;
-
-    // --- Simulator accessors (also valid in continuing-session mode) ---
-    bool connected() const;
-    const std::vector<std::uint8_t>& got() const;  // the peer's bytes delivered so far
-    bool sent_acked() const;                       // our payload acknowledged in full
-    bool closed() const;                           // the session is over (DISC done)
-
-    void start_connect(std::string callee, int cap);  // the caller: CONNECT to `callee` with width cap `cap`
-    void start_disconnect();                          // the caller: DISC
 
     // One 10 ms block: BLOCK receive samples in (8 kHz), BLOCK transmit samples out (silence when not sending).
     std::array<double, BLOCK> step(std::span<const double> rx_8k);
 
-    // --- Station / Transmitter integration ---
-    struct TxChunk {
-        std::shared_ptr<const std::vector<double>> audio;
-        bool open = false;  // true on first part of a streamed burst (Step::tx_burst + tx_open)
-        bool end = false;   // true on final part of a streamed burst (Step::tx_more + tx_end)
-    };
     bool ptt() const;
-    void set_stream_tx(bool on);  // true for Station's streaming Transmitter hand-over (tx_open/tx_more/tx_end)
-    std::vector<TxChunk> take_tx_chunks();
-    bool take_tx_abort();
-    void set_ptt_delay(double s);
     void set_tx_latency(double s);  // thread-safe (called from transmit thread)
-    void set_on_burst(std::function<void(const arq::BurstHeard&)> cb);
-    void set_on_decoded(std::function<void(int decoded, int failed)> cb);
 
     // --- solo_host::SessionBackend ---
     double now() const override;
@@ -134,8 +93,7 @@ public:
     std::vector<std::int64_t> take_sent() override;
     std::vector<solo_host::HeardBurst> take_heard() override;
     void set_access(int persist, double slot_s) override;
-    // The widest session this station calls with (0: 500 Hz, 1: 1 kHz, 2: 2.3 kHz, the default): a host's wider BW
-    // command is clamped to it. The ESP32-S3 station keeps to 500 Hz, the width its benches cover.
+    // The widest session this station calls with (0: 500 Hz, 1: 1 kHz, 2: 2.3 kHz, the default).
     void set_max_cap(int cap);
 
 private:

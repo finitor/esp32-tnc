@@ -57,13 +57,8 @@ public:
     void feed(std::span<const float> x, std::int64_t x0);
     // Reset streaming state in place without freeing/reallocating ring_.
     void reset();
-    // Drop rows starting before sample s.
-    void drop_before(std::int64_t s);
     const float* row(std::int64_t b) const;  // nullptr if not held
     int nb() const { return nb_; }
-    std::size_t held_rows() const { return n_; }
-    std::size_t ring_bytes() const { return cap_ * static_cast<std::size_t>(4 * nb_) * sizeof(float); }
-    std::size_t overflows() const { return overflow_; }
 
     // receive_tracked's cache of the last fine pass (its start and CFO decide it: the samples there are fixed)
     mutable bool has_last = false;
@@ -84,10 +79,6 @@ private:
     std::int64_t b0_ = 0;            // row index of the oldest held row
 };
 
-// connect::receive_tracked over candidate starts [lo_abs, hi_abs) with the default CFO grid (+-25 Hz, R/4 steps).
-// x: the stream from sample x0 (needed for the fine stage only).
-Detection receive_tracked(const GridP& g, const Tracker& tr, std::span<const float> x, std::int64_t x0,
-                          std::int64_t lo_abs, std::int64_t hi_abs);
 
 // receive_tracked resumable: the constructor runs the sync search (over the tracker's rows: they must be held now);
 // then step() runs the fine stage a part at a time (each of the 3 CFO passes, then the data symbols' bit LLRs), the
@@ -112,12 +103,5 @@ private:
     std::vector<float> E_, scratch_;
 };
 
-// Stage timers in the clock's ticks (set now_ticks before use).
-struct Prof {
-    std::uint64_t feed = 0, search = 0, fine = 0;
-    std::uint64_t f_kernel = 0, f_corr = 0, f_llr = 0, f_bits = 0;  // parts of fine
-};
-extern Prof prof;
-extern std::uint64_t (*now_ticks)();
 
 }  // namespace c1f

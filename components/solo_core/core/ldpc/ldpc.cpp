@@ -1,8 +1,6 @@
 #include "ldpc/ldpc.hpp"
 
 #include <algorithm>
-#include <atomic>
-#include <cstdlib>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -11,7 +9,6 @@
 #include <string>
 #include <type_traits>
 
-#include "util/cancel.hpp"
 #include "util/simd.hpp"
 
 #ifdef __clang__
@@ -93,18 +90,6 @@ Code Code::mother(int n_) const {
     return m;
 }
 
-std::pair<std::vector<int>, std::vector<int>> Code::edges() const {
-    std::pair<std::vector<int>, std::vector<int>> out;
-    for (int r = 0; r < mb; ++r)
-        for (int c = 0; c < kb + mb; ++c)
-            if (const int s = shift(r, c); s >= 0)
-                for (int i = 0; i < z; ++i) {
-                    out.first.push_back(r * z + i);
-                    out.second.push_back(c * z + (i + s) % z);
-                }
-    return out;
-}
-
 namespace {
 
 // out[i] ^= in[(i + s) mod z] for i < z: one circulant block times x.
@@ -178,30 +163,10 @@ Mat<std::uint8_t> Code::encode(const Mat<std::uint8_t>& bits) const {
     return out;
 }
 
-std::vector<std::uint8_t> Code::syndrome_ok(const Mat<std::uint8_t>& full) const {
-    if (static_cast<int>(full.cols) != n_cols()) throw std::invalid_argument("expected (B, n_cols) codewords");
-    std::vector<std::uint8_t> ok(full.rows, 1);
-    std::vector<std::uint8_t> syn(z);
-    for (std::size_t b = 0; b < full.rows; ++b)
-        for (int r = 0; r < mb && ok[b]; ++r) {
-            std::fill(syn.begin(), syn.end(), 0);
-            for (int c = 0; c < kb + mb; ++c)
-                if (const int s = shift(r, c); s >= 0) xor_shifted(syn.data(), full[b] + c * z, z, s);
-            ok[b] = std::all_of(syn.begin(), syn.end(), [](auto v) { return (v & 1) == 0; });
-        }
-    return ok;
-}
-
 // --- decoder ----------------------------------------------------------------
 
 namespace {
 
-// ph.sum(axis=-1) in ldpc.Decoder, over a check's n = dmax slots: a[0..d)
-// real, a[d..n) zero padding. numpy's order depends on the batch size:
-// v2c[:, chk] comes out batch-innermost for B > 1, so numpy adds the slots
-// in turn; for B = 1 the slots are contiguous and it sums pairwise (8
-// accumulators from n = 8). So a codeword's soft values in Python depend
-// on what it was batched with, and here likewise.
 float numpy_sum(const float* a, int d, int n, bool pairwise) {
     if (!pairwise || n < 8) {
         float res = 0.0f;
@@ -219,63 +184,7 @@ float numpy_sum(const float* a, int d, int n, bool pairwise) {
     return 0.0f + res;
 }
 
-constexpr double LN2 = 0x1.62e42fefa39efp-1;
-constexpr double LN2_HI = 0x1.62e42fee00000p-1, LN2_LO = 0x1.a39ef35793c76p-33;
-constexpr double SHIFTER = 0x1.8p52;  // adding it rounds to an integer, held in the low bits
-
-// ldpc._phi, -log(tanh(clip(x, 1e-7, 30) / 2)), with numpy's float32
-// roundings: the clipped x, x / 2, tanh's result and log's result are each
-// a float. tanh and log are evaluated in double, so each float is
-// correctly rounded (test_ldpc checks how often); numpy's own SIMD float32
-// tanh and log are not (about 1 result in 5 differs by an ULP). In place over
-// v[0..n), branch-free and written into the loop so it vectorizes at -O2.
-// Most of a decode: the AVX-512 clone is 1.5x the AVX2 one on the whole
-// decode, bit for bit (checked over every float32).
-DATA2G_SIMD_CLONES void phi_all(float* __restrict v, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) {
-        // np.clip(x, 1e-7, 30), NaN passing through. Selects are bitwise
-        // throughout: GCC turns ?: into branches here and stops vectorizing.
-        auto pick = [](bool c, auto a, auto b) {
-            using U = std::conditional_t<sizeof(a) == 8, std::uint64_t, std::uint32_t>;
-            const U mask = -static_cast<U>(c);
-            return std::bit_cast<decltype(a)>((std::bit_cast<U>(a) & mask) | (std::bit_cast<U>(b) & ~mask));
-        };
-        float x = v[i];
-        x = pick(x < 1e-7f, 1e-7f, x);
-        x = pick(x > 30.0f, 30.0f, x);
-        const double h = x * 0.5f;
-        // tanh(h) = (1 - e) / (1 + e), e = exp(-2h) = 2^-k exp(-r)
-        const double xd = 2.0 * h;
-        const double m = xd * (1.0 / LN2) + SHIFTER;
-        const double kd = m - SHIFTER;
-        const double u = (kd * LN2_HI - xd) + kd * LN2_LO;  // -r, |r| <= ln2 / 2
-        // exp(u), Taylor to u^10 / 10!: relative error < 3e-13
-        const double p = 1 + u * (1 + u * (1. / 2 + u * (1. / 6 + u * (1. / 24 + u * (1. / 120 + u * (1. / 720 +
-                         u * (1. / 5040 + u * (1. / 40320 + u * (1. / 362880 + u * (1. / 3628800))))))))));
-        const double scale = std::bit_cast<double>((std::uint64_t{1023} << 52) - (std::bit_cast<std::uint64_t>(m) << 52));
-        const double e = scale * p;
-        const double t_exp = (1.0 - e) / (1.0 + e);
-        // Small h, where 1 - e cancels: the series to h^9 (error < h^11 / 100).
-        const double h2 = h * h;
-        const double t_ser = h * (1.0 + h2 * (-1.0 / 3 + h2 * (2.0 / 15 + h2 * (-17.0 / 315 + h2 * (62.0 / 2835)))));
-        const float t = static_cast<float>(pick(h < 0.0625, t_ser, t_exp));
-        // log(t) = k ln2 + log(mant), mant in [sqrt(1/2), sqrt(2)): 2 atanh(s),
-        // series to s^13 (relative error < 2e-12).
-        const std::uint32_t bits = std::bit_cast<std::uint32_t>(t) - 0x3f3504f3u;
-        const int k = static_cast<std::int32_t>(bits) >> 23;
-        const double mant = std::bit_cast<float>((bits & 0x7fffffu) + 0x3f3504f3u);
-        const double s = (mant - 1.0) / (mant + 1.0), s2 = s * s;
-        const double q = 1 + s2 * (1. / 3 + s2 * (1. / 5 + s2 * (1. / 7 + s2 * (1. / 9 + s2 * (1. / 11 + s2 * (1. / 13))))));
-        v[i] = static_cast<float>(-(k * LN2 + 2.0 * s * q));
-    }
-}
-
-// phi_all in single precision, the decoders' default (set_exact_phi): the same -log(tanh(x / 2)) with the
-// polynomials cut to what a float result needs (relative error about 1e-6 against phi_all), four lanes on
-// NEON and SSE rather than two, and about half the arithmetic: a decode is 1.6x faster on x86-64, with the
-// same frame error rate (1.6M codewords, 6 modes, AWGN/MPP/MPD waterfalls and floors: 11 vs 13 codewords
-// lost by one side only, out of 61.5k errors). The decoder is receiver-only, so this changes nothing on
-// the wire; it does give up phi_all's bit-for-bit match with the Python reference.
+// Single-precision -log(tanh(clip(x, 1e-7, 30) / 2)).
 DATA2G_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
     constexpr float LOG2E = 1.442695041f, LN2_HI_F = 0.693145752f, LN2_LO_F = 1.42860677e-6f, SHIFT_F = 12582912.0f;
     constexpr float LN2_F = 0.693147182f;
@@ -289,7 +198,6 @@ DATA2G_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
         x = pick(x < 1e-7f, 1e-7f, x);
         x = pick(x > 30.0f, 30.0f, x);
         const float h = x * 0.5f;
-        // e = exp(-x) = 2^-k exp(-r), r = x - k ln2, |r| <= ln2 / 2
         const float m = x * LOG2E + SHIFT_F;
         const float kf = m - SHIFT_F;
         const float r = (x - kf * LN2_HI_F) - kf * LN2_LO_F;
@@ -300,7 +208,6 @@ DATA2G_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
         const float h2 = h * h;
         const float t_ser = h * (1.0f + h2 * (-1.0f / 3 + h2 * (2.0f / 15 + h2 * (-17.0f / 315))));
         const float t = pick(h < 0.125f, t_ser, t_exp);
-        // log(t) = k ln2 + 2 atanh(s), mant in [sqrt(1/2), sqrt(2))
         const std::uint32_t bits = std::bit_cast<std::uint32_t>(t) - 0x3f3504f3u;
         const int kk = static_cast<std::int32_t>(bits) >> 23;
         const float mant = std::bit_cast<float>((bits & 0x7fffffu) + 0x3f3504f3u);
@@ -309,8 +216,6 @@ DATA2G_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
         v[i] = -(static_cast<float>(kk) * LN2_F + 2.0f * sv * q);
     }
 }
-
-std::atomic<bool> exact_phi{std::getenv("DATA2G_EXACT_PHI") != nullptr};
 
 // Variable-to-check messages: m = tot[var[e]] - c2v[e], as sign and size.
 DATA2G_SIMD_CLONES void v2c(const float* __restrict t, const float* __restrict c, const int* __restrict var,
@@ -323,10 +228,6 @@ DATA2G_SIMD_CLONES void v2c(const float* __restrict t, const float* __restrict c
 }
 
 }  // namespace
-
-void phi(std::span<float> v) { phi_all(v.data(), v.size()); }
-
-bool set_exact_phi(bool exact) { return exact_phi.exchange(exact); }
 
 Decoder::Decoder(const Code& code)
     : k_(code.k), n_cols_(code.n_cols()), filler_end_(code.kb * code.z), n_checks_(code.mb * code.z), dmax_(0),
@@ -361,8 +262,6 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
         for (std::size_t j = 0; j < sent_.size(); ++j) ch[b][sent_[j]] = std::min(std::max(llr[b][j], -CH_CLAMP), CH_CLAMP);
         std::fill(ch[b] + k_, ch[b] + filler_end_, BIG);
     }
-    // ch + gather @ c2v as scipy's csr product sums it: each variable's
-    // messages in edge order, from 0, then added to ch.
     auto total = [&](std::size_t b) {
         const float* c = c2v[b];
         for (int v = 0; v < n_cols_; ++v) {
@@ -373,21 +272,16 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
     };
     for (std::size_t b = 0; b < B; ++b) total(b);
 
-    // Codewords are independent within an iteration: one pool task each.
-    // Only the stop (every codeword at once) couples them, as in Python.
     struct Scratch {
         std::vector<float> m, mag, ph;
         std::vector<std::uint8_t> neg, hard;
     };
     const int z = n_checks_ / layers_;
     std::vector<std::uint8_t> ok(B, 0);
-    const auto phi_fn = exact_phi.load(std::memory_order_relaxed) ? phi_all : phi_all_fast;
     for (int it = 0; it < iters; ++it) {
-        cancel::check();
         const bool bp = alpha.empty();
         const float a = bp ? 0.0f : alpha.size() == 1 ? alpha[0] : alpha[static_cast<std::size_t>(it)];
         for (std::size_t b = 0; b < B; ++b) {
-            cancel::check();
             thread_local Scratch w;
             w.m.resize(E);
             w.mag.resize(E);
@@ -401,8 +295,6 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
             float* c = c2v[b];
             float* t = tot[b];
             if (bp) {
-                // ldpc.Decoder._layered: each base row's Z checks (a contiguous edge range, each variable at most
-                // once) from the totals less their old messages, then the totals take the new ones at once
                 for (int l = 0; l < layers_; ++l) {
                     const int lo = chk_ptr_[l * z], hi = chk_ptr_[(l + 1) * z], n = hi - lo;
                     for (int e = lo; e < hi; ++e) w.m[e] = t[var_[e]] - c[e];
@@ -411,7 +303,7 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
                         mag[e] = std::fabs(w.m[e]);
                     }
                     std::copy(mag.begin() + lo, mag.begin() + hi, ph.begin() + lo);
-                    phi_fn(ph.data() + lo, static_cast<std::size_t>(n));
+                    phi_all_fast(ph.data() + lo, static_cast<std::size_t>(n));
                     for (int q = l * z; q < (l + 1) * z; ++q) {
                         const int e0 = chk_ptr_[q], d = chk_ptr_[q + 1] - e0;
                         const float S = numpy_sum(&ph[e0], d, dmax_, B == 1);
@@ -422,10 +314,7 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
                             neg[e] ^= sneg;
                         }
                     }
-                    phi_fn(mag.data() + lo, static_cast<std::size_t>(n));
-                    // -x is x with the sign bit flipped: spelled so, since the
-                    // ?: became a branch mispredicted on half the edges (55% of
-                    // a failing decode)
+                    phi_all_fast(mag.data() + lo, static_cast<std::size_t>(n));
                     for (int e = lo; e < hi; ++e) {
                         c[e] = std::bit_cast<float>(std::bit_cast<std::uint32_t>(mag[e]) ^ (std::uint32_t{neg[e]} << 31));
                         t[var_[e]] = w.m[e] + c[e];
@@ -433,8 +322,6 @@ Decoded Decoder::decode(const Mat<float>& llr, int iters, std::span<const float>
                 }
             } else {
                 v2c(t, c, var_.data(), E, neg.data(), mag.data());
-                // Normalized min-sum over the check's dmax slots, padding
-                // reading BIG; ties go to the first slot (argmin).
                 for (int q = 0; q < n_checks_; ++q) {
                     const int e0 = chk_ptr_[q], d = chk_ptr_[q + 1] - e0;
                     float min1 = INFINITY, min2 = INFINITY;

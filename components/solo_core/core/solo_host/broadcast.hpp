@@ -80,7 +80,6 @@ public:
     };
     const std::map<int, Port>& ports() const { return ports_; }
     std::size_t queued() const { return queue_.size(); }
-    std::size_t in_flight() const { return inflight_.size(); }  // bursts handed to the engine, not yet sent
 
 private:
     struct Queued {

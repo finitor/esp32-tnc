@@ -16,14 +16,11 @@
 #include "connect/connect_tables.hpp"
 #include "constellation/constellation.hpp"
 #include "scfde/scfde_tables.hpp"
-#include "txcond.hpp"
-
 namespace sff {
 
 namespace {
 constexpr double PI = std::numbers::pi;
 constexpr double FS = 8000.0;
-constexpr std::size_t CHUNK = 4000, OV = 512;  // the engine's streaming TX (engine.cpp: TX_CHUNK, OV)
 }  // namespace
 
 // ---------------------------------------------------------------- CPM tones
@@ -240,23 +237,6 @@ void ScfdeSource::fill(std::size_t i0, std::size_t n, float* out) {
         const std::size_t l = static_cast<std::size_t>(i) & 15U;
         out[q] = br * up_r_[l] - bi * up_i_[l];
     }
-}
-
-// ---------------------------------------------------------------- the streaming conditioning
-
-TxStream::TxStream(std::unique_ptr<TxSource> src, Kind kind, const solo::scfde::Spec* sc, const solo::cpm::Grid* g, int cap)
-    : src_(std::move(src)), kind_(kind), sc_(sc), g_(g), cap_(cap) {}
-
-std::vector<float> TxStream::chunk() {
-    const std::size_t total = src_->size();
-    if (pos_ >= total) return {};
-    const std::size_t c0 = pos_, c1 = std::min(total, c0 + CHUNK);
-    const std::size_t lo = c0 > OV ? c0 - OV : 0, hi = std::min(total, c1 + OV);
-    std::vector<float> slice(hi - lo);
-    src_->fill(lo, hi - lo, slice.data());
-    const auto cond = kind_ == Kind::scfde ? scfde_condition_f(*sc_, slice) : cpm_bandpass_f(*g_, slice, cap_);
-    pos_ = c1;
-    return {cond.begin() + static_cast<std::ptrdiff_t>(c0 - lo), cond.begin() + static_cast<std::ptrdiff_t>(c1 - lo)};
 }
 
 }  // namespace sff
