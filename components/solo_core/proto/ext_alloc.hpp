@@ -1,0 +1,101 @@
+// An allocator for large, long-lived buffers that shouldn't take internal RAM on the ESP32-S3: there it asks for
+// PSRAM (heap_caps_malloc, MALLOC_CAP_SPIRAM), falling back to any memory; elsewhere it is plain malloc.
+// Why: ESP-IDF serves allocations under CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (128 KB) from internal RAM first, so the
+// LDPC graphs and decoder states, each buffer under that size, filled it (300 KB taken, 32 bytes left at the low
+// point, 2026-11-28).
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <new>
+#include <vector>
+
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
+namespace sff {
+
+// Live bytes each allocator holds (a census for the benches; single-threaded, as the prototypes).
+struct AllocLive {
+    std::size_t ext = 0, ext_peak = 0, in = 0, in_peak = 0;
+    std::size_t ext_missed = 0, in_missed = 0;  // bytes the preferred memory couldn't take (served from any memory)
+};
+inline AllocLive& alloc_live() {
+    static AllocLive a;
+    return a;
+}
+
+template <typename T>
+struct ExtAlloc {
+    using value_type = T;
+    ExtAlloc() = default;
+    template <typename U>
+    ExtAlloc(const ExtAlloc<U>&) {}
+
+    T* allocate(std::size_t n) {
+        const std::size_t bytes = n * sizeof(T);
+#ifdef ESP_PLATFORM
+        void* p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!p) p = std::malloc(bytes), alloc_live().ext_missed += bytes;
+#else
+        void* p = std::malloc(bytes);
+#endif
+        if (!p && bytes) throw std::bad_alloc();
+        auto& a = alloc_live();
+        a.ext += bytes, a.ext_peak = std::max(a.ext_peak, a.ext);
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t n) {  // ESP-IDF's free() takes heap_caps_malloc memory too
+        alloc_live().ext -= n * sizeof(T);
+        std::free(p);
+    }
+
+    template <typename U>
+    bool operator==(const ExtAlloc<U>&) const { return true; }
+};
+
+template <typename T>
+using ext_vector = std::vector<T, ExtAlloc<T>>;
+
+// The opposite: a hot working buffer that must not land in PSRAM (an FFT's strided access thrashes its cache:
+// s3/txcond, 2026-11-28). Internal RAM on the S3 (MALLOC_CAP_INTERNAL; any memory if that fails), malloc elsewhere.
+// The internal RAM an internal-preferring buffer must leave free (bytes): the rest of the system's share.
+inline constexpr std::size_t INT_FLOOR = 48 * 1024;
+
+template <typename T>
+struct IntAlloc {
+    using value_type = T;
+    IntAlloc() = default;
+    template <typename U>
+    IntAlloc(const IntAlloc<U>&) {}
+    T* allocate(std::size_t n) {
+        const std::size_t bytes = n * sizeof(T);
+#ifdef ESP_PLATFORM
+        // Internal RAM only while INT_FLOOR stays free after it: Wi-Fi, lwIP and USB need internal RAM too, and with
+        // no floor the engine's buffers took all but 16 B and every ESP-NOW send failed (s3/host, 2026-11-29).
+        void* p = nullptr;
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= bytes + INT_FLOOR)
+            p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!p) p = std::malloc(bytes), alloc_live().in_missed += bytes;
+#else
+        void* p = std::malloc(bytes);
+#endif
+        if (!p && bytes) throw std::bad_alloc();
+        auto& a = alloc_live();
+        a.in += bytes, a.in_peak = std::max(a.in_peak, a.in);
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t n) {
+        alloc_live().in -= n * sizeof(T);
+        std::free(p);
+    }
+    template <typename U>
+    bool operator==(const IntAlloc<U>&) const { return true; }
+};
+
+template <typename T>
+using int_vector = std::vector<T, IntAlloc<T>>;
+
+}  // namespace sff

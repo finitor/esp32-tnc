@@ -1,0 +1,320 @@
+// Solo as a station on the ESP32-S3: the first image of the control plane end to end.
+//   core 0: host_net's USB CDC-NCM network and TCP server (command 8300, data 8301, KISS 8100, rigctld 4532), and
+//           link8k's ESP-NOW audio link (Neon, ../../host_net, ../../link8k);
+//   core 0: the audio tick every 10 ms (audio_tick_10ms: link8k <-> the RX/TX rings, PTT and the LED);
+//   core 1: SoloHost (native/core/solo_host) over the port's engine (proto/enginef: SoloEngineF), stepped by
+//           engine_step_available as audio arrives (Neon's split, host_net/include/modem_loop.hpp: a slow step
+//           lags the rings instead of the air).
+// The console is UART0 (the COM jack); every STATS_S it prints the heap and the modem loop's timing.
+#include <atomic>
+#include <new>
+#include <cinttypes>
+#include <cstdint>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "enginef.hpp"
+#include "ext_alloc.hpp"
+#include "txcond.hpp"
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+
+#include "esp_cpu.h"
+#include "esp_system.h"
+#include "esp_rom_sys.h"
+#include "esp_rom_uart.h"
+#include "soc/rtc_cntl_reg.h"
+#include "tusb.h"
+#include "soc/usb_wrap_reg.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "host_bridge.hpp"
+#include "host_net.hpp"
+#include "link8k.h"
+#include "modem_loop.hpp"
+#include "rigctld_lite.hpp"
+#include "solo_host/broadcast.hpp"
+#include "solo_host/solo_host.hpp"
+#include "status_led.h"
+
+extern "C" esp_err_t host_net_ncm_start(uint8_t subnet_octet);
+extern "C" esp_err_t link8k_espnow_start(link8k_t* l, const char* name, uint8_t channel);
+extern "C" void link8k_espnow_counters(uint32_t* err_nomem, uint32_t* err_other, int* last_err, uint32_t* no_ack,
+                                       uint32_t* queue_full);
+
+namespace {
+
+constexpr const char* TAG = "solo";
+constexpr int ENGINE_CAP = 0;          // the 500 Hz station (sc500 and the CPM rungs), as the board benches
+constexpr std::uint8_t ESPNOW_CHANNEL = 6;
+constexpr int STATS_S = 5;
+// Maintenance port, on the USB network only: the line "download" reboots into the ROM's download mode, so a board
+// whose native USB jack is the network can be reflashed without its BOOT button (idf.py -p <its USB-JTAG port> flash).
+constexpr std::uint16_t MAINT_PORT = 8399;
+constexpr std::size_t TX_COND_SAMPLES = 4000 + 2 * 512;
+
+solo::esp32::HostBridge g_bridge;
+solo::esp32::RadioState g_radio;
+link8k_t g_link;
+solo::esp32::AudioRings* g_rings = nullptr;  // in PSRAM (about 41 KB)
+
+// the engine task's timing since the last stats line (core 1 writes, the stats task reads and resets): steps, the
+// longest engine_step_available call, time busy
+std::atomic<std::uint32_t> g_steps{0}, g_worst_us{0}, g_late{0};
+std::atomic<std::uint64_t> g_busy_us{0};
+
+std::uint32_t now_ms() { return static_cast<std::uint32_t>(esp_timer_get_time() / 1000); }
+
+void audio_task(void*) {
+    bool active_tx = false;
+    TickType_t wake = xTaskGetTickCount();
+    for (;;) {
+        solo::esp32::audio_tick_10ms(*g_rings, g_link, g_radio, now_ms(), active_tx);
+        if (xTaskDelayUntil(&wake, pdMS_TO_TICKS(10)) == pdFALSE) g_late.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// cycle counter for the engine's per-section profile (sff::EngineProf), as s3/engine
+std::uint64_t cycles() {
+    static std::uint32_t last = 0;
+    static std::uint64_t high = 0;
+    const std::uint32_t c = esp_cpu_get_cycle_count();
+    if (c < last) high += 1ULL << 32;
+    last = c;
+    return high | c;
+}
+constexpr double CPU_HZ = 240e6;
+
+// The slowest single engine step since the last stats line and its sections (core 1 writes under g_prof_mux).
+portMUX_TYPE g_prof_mux = portMUX_INITIALIZER_UNLOCKED;
+std::uint64_t g_worst_step = 0;
+sff::EngineProf g_worst_prof{};
+
+// The engine as engine_step_available sees it, timing each step.
+// A test channel at the receiving end: white Gaussian noise added to every received block, its RMS in dB against
+// unit-PEP audio (mac/bench_engine's convention: "noise 5" is +5 dB). Set from the maintenance port; off by default.
+std::atomic<float> g_noise_rms{0.0f};
+
+float gauss() {  // Box-Muller on a xorshift32
+    static std::uint32_t x = 0x9E3779B9u ^ esp_random();
+    static bool have = false;
+    static float spare = 0.0f;
+    if (have) return have = false, spare;
+    auto u = [] {
+        x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+        return (static_cast<float>(x >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    };
+    const float r = std::sqrt(-2.0f * std::log(u())), a = 6.2831853f * u();
+    spare = r * std::sin(a), have = true;
+    return r * std::cos(a);
+}
+
+struct ProfEngine {
+    sff::SoloEngineF& e;
+    bool ptt() const { return e.ptt(); }
+    std::array<double, sff::SoloEngineF::BLOCK> step(std::span<const double> x) {
+        const float nr = g_noise_rms.load(std::memory_order_relaxed);
+        std::array<double, sff::SoloEngineF::BLOCK> xn{};
+        if (nr > 0.0f) {
+            for (std::size_t i = 0; i < xn.size() && i < x.size(); ++i) xn[i] = x[i] + nr * gauss();
+            x = xn;
+        }
+        const std::uint64_t t0 = cycles();
+        auto r = e.step(x);
+        const std::uint64_t dt = cycles() - t0;
+        if (dt > g_worst_step) {
+            taskENTER_CRITICAL(&g_prof_mux);
+            g_worst_step = dt, g_worst_prof = sff::eprof();
+            taskEXIT_CRITICAL(&g_prof_mux);
+        }
+        return r;
+    }
+};
+
+void modem_task(void*) {
+    sff::eprof_ticks = cycles;
+    auto eng = std::make_unique<sff::SoloEngineF>("N0CALL", ENGINE_CAP,
+                                                  (static_cast<std::uint64_t>(esp_random()) << 32) | esp_random(), true);
+    eng->set_max_cap(ENGINE_CAP);  // Ragtime asks for BW2300; this board keeps to 500 Hz
+    solo::solo_host::SoloHost host(*eng);
+    // broadcasts, as native's SoloModem (app/solo_modem.cpp): without them SoloHost dropped Ragtime's broadcast frames
+    solo::solo_host::BroadcastPorts bcast(*eng, "fsk8r50-r1/3");
+    host.bcast = &bcast;
+    ProfEngine pe{*eng};
+    for (;;) {
+        const std::int64_t t0 = esp_timer_get_time();
+        const std::size_t ran = solo::esp32::engine_step_available(pe, &host, &g_bridge, g_radio, *g_rings);
+        if (ran == 0) {
+            vTaskDelay(1);  // nothing to step: wait for the next audio block
+            continue;
+        }
+        const auto dt = static_cast<std::uint32_t>(esp_timer_get_time() - t0);
+        g_steps.fetch_add(static_cast<std::uint32_t>(ran), std::memory_order_relaxed);
+        g_busy_us.fetch_add(dt, std::memory_order_relaxed);
+        if (dt > g_worst_us.load(std::memory_order_relaxed)) g_worst_us.store(dt, std::memory_order_relaxed);
+    }
+}
+
+void net_task(void*) {
+    solo::esp32::HostNetConfig cfg;
+    cfg.on_freq_change = [](std::uint32_t hz) { link8k_set_radio(&g_link, hz, hz); };
+    solo::esp32::HostNet net(g_bridge, g_radio, cfg, &g_rings->mon);  // :8302, the live 8 kHz PCM tap (Neon)
+    if (!net.start()) ESP_LOGE(TAG, "host_net: listening failed");
+    else ESP_LOGI(TAG, "host_net: command %u, data %u, KISS %u, rigctld %u", net.cmd_port(), net.data_port(),
+                  net.kiss_port(), net.rig_port());
+    for (;;) net.poll_once(5);
+}
+
+void maint_task(void*) {
+    const int l = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET, a.sin_port = htons(MAINT_PORT), a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (l < 0 || bind(l, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(l, 1) != 0) {
+        ESP_LOGE(TAG, "maintenance port %u not opened", MAINT_PORT);
+        vTaskDelete(nullptr);
+    }
+    for (;;) {
+        const int c = accept(l, nullptr, nullptr);
+        if (c < 0) continue;
+        char buf[32] = {};
+        const int n = recv(c, buf, sizeof buf - 1, 0);
+        if (n > 0 && std::strncmp(buf, "download", 8) == 0) {
+            send(c, "rebooting into download mode\n", 29, 0);
+            close(c);
+            ESP_LOGW(TAG, "maintenance: rebooting into download mode");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            // the internal USB PHY back to USB-Serial/JTAG (TinyUSB gave it to USB-OTG, and RTC registers keep that
+            // across a software reset: without this the ROM's download mode had no port on the native jack)
+            // Neon's Q11 Try 1 (EXPERIMENTS.md): esp_restart() resets only the CPUs, leaving TinyUSB's USB-OTG and the
+            // PHY routing as they were, so the ROM's download mode had no port on the native jack. Detach USB-OTG,
+            // put the RTC-domain PHY mux and USB reset bits back to their defaults (USB-Serial/JTAG on the internal
+            // PHY), latch download boot, and reset the whole digital core (rst:0x3), which keeps the RTC domain.
+            tud_disconnect();
+            CLEAR_PERI_REG_MASK(USB_WRAP_OTG_CONF_REG, USB_WRAP_USB_PAD_ENABLE);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            CLEAR_PERI_REG_MASK(RTC_CNTL_USB_CONF_REG, RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL |
+                                                           RTC_CNTL_USB_RESET_DISABLE | RTC_CNTL_IO_MUX_RESET_DISABLE);
+            REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+            esp_rom_output_tx_wait_idle(0);
+            esp_rom_software_reset_system();
+        }
+        if (n > 0 && std::strncmp(buf, "noise", 5) == 0) {
+            char reply[64];
+            const char* arg = buf + 5;
+            while (*arg == ' ') ++arg;
+            if (std::strncmp(arg, "off", 3) == 0) {
+                g_noise_rms.store(0.0f);
+                std::snprintf(reply, sizeof reply, "noise off\n");
+            } else {
+                const float db = std::strtof(arg, nullptr);
+                g_noise_rms.store(std::pow(10.0f, db / 20.0f));
+                std::snprintf(reply, sizeof reply, "noise %.1f dB (RMS %.3f)\n", db, std::pow(10.0f, db / 20.0f));
+            }
+            ESP_LOGI(TAG, "maintenance: %s", reply);
+            send(c, reply, std::strlen(reply), 0);
+            close(c);
+            continue;
+        }
+        send(c, "commands: download, noise <dB>|off\n", 35, 0);
+        close(c);
+    }
+}
+
+void stats_task(void*) {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(STATS_S * 1000));
+        const std::uint32_t n = g_steps.exchange(0), worst = g_worst_us.exchange(0), late = g_late.exchange(0);
+        const std::uint64_t busy = g_busy_us.exchange(0);
+        ESP_LOGI(TAG, "engine steps %" PRIu32 ", busy %.1f%%, longest call %.1f ms; audio ticks late %" PRIu32
+                 ", RX overruns %" PRIu32 ", TX underruns %" PRIu32 ", ring peaks RX %" PRIu32 " TX %" PRIu32 "; internal free %u "
+                 "(lowest %u), largest block %u; PSRAM free %u",
+                 n, busy / (STATS_S * 1e4), worst / 1e3, late, g_rings->rx_overruns.load(), g_rings->tx_underruns.load(),
+                 g_rings->rx_peak_depth.load(), g_rings->tx_peak_depth.load(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        {
+            // the ESP-NOW link's counters (cumulative since boot): what a receiver loses before the engine sees it
+            link8k_status_t ls{};
+            link8k_get_status(&g_link, &ls, now_ms());
+            ESP_LOGI(TAG, "link: peer %s rssi %d dBm, sent %" PRIu32 " (failed %" PRIu32 "), received %" PRIu32 ", lost %" PRIu32
+                     ", late %" PRIu32 ", underruns %" PRIu32 ", repeated %" PRIu32 ", skipped %" PRIu32 ", overruns %" PRIu32
+                     ", dropped %" PRIu32 ", buffer %" PRIu32 " ms",
+                     ls.peer ? ls.peer_name : "-", ls.has_rssi ? ls.rssi_dbm : 0, ls.sent, ls.send_failed, ls.received,
+                     ls.lost, ls.late, ls.underruns, ls.repeated, ls.skipped, ls.overruns, ls.dropped, ls.buffer_ms);
+            std::uint32_t nomem = 0, other = 0, noack = 0, qfull = 0;
+            int last = 0;
+            link8k_espnow_counters(&nomem, &other, &last, &noack, &qfull);
+            ESP_LOGI(TAG, "link sends: no TX buffer %" PRIu32 ", other refusals %" PRIu32 " (last %s), not acknowledged %" PRIu32
+                     ", TX queue full %" PRIu32, nomem, other, last ? esp_err_to_name(last) : "-", noack, qfull);
+        }
+        taskENTER_CRITICAL(&g_prof_mux);
+        const std::uint64_t ws = g_worst_step;
+        const sff::EngineProf wp = g_worst_prof;
+        g_worst_step = 0;
+        taskEXIT_CRITICAL(&g_prof_mux);
+        if (ws > 0) {
+            char t[512];
+            int m = std::snprintf(t, sizeof t, "internal-preferring buffers served from PSRAM %u B; slowest step %.1f ms:",
+                                  (unsigned)sff::alloc_live().in_missed, ws / CPU_HZ * 1e3);
+            std::uint64_t in = 0;
+            for (int k = 0; k < sff::EngineProf::N && m < (int)sizeof t - 1; ++k) {
+                in += wp.step[k];
+                if (wp.step[k] * 1e3 / CPU_HZ >= 0.5)
+                    m += std::snprintf(t + m, sizeof t - m, " %s %.1f;", sff::EngineProf::name(k), wp.step[k] / CPU_HZ * 1e3);
+            }
+            if (m < (int)sizeof t - 1) std::snprintf(t + m, sizeof t - m, " other %.1f", (ws > in ? ws - in : 0) / CPU_HZ * 1e3);
+            ESP_LOGI(TAG, "%s", t);
+        }
+    }
+}
+
+}  // namespace
+
+// A task the station can't run without: stop with the reason rather than run silently without it.
+void start_task(TaskFunction_t fn, const char* name, std::uint32_t stack, UBaseType_t prio, BaseType_t core) {
+    if (xTaskCreatePinnedToCore(fn, name, stack, nullptr, prio, nullptr, core) != pdPASS) {
+        ESP_LOGE(TAG, "task %s (%u B stack) not created: internal free %u, largest block %u", name, (unsigned)stack,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        abort();
+    }
+}
+
+extern "C" void app_main() {
+    ESP_LOGI(TAG, "start: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    // The big internal blocks first, before USB and Wi-Fi split internal RAM up: TX conditioning's FFT work buffer
+    // (64 KB; taken later it fell to PSRAM and a 0.5 s chunk took 525-600 ms to condition, longer than it airs,
+    // 2026-11-28; the engine's chunks are 4000 samples with 512 of overlap each side, proto/enginef.cpp step 2), then
+    // the engine task's 64 KB stack (after Wi-Fi it no longer fitted, and the task was silently missing).
+    sff::tx_reserve(TX_COND_SAMPLES);
+    void* rings_mem = heap_caps_malloc(sizeof(solo::esp32::AudioRings), MALLOC_CAP_SPIRAM);
+    g_rings = new (rings_mem) solo::esp32::AudioRings();
+    start_task(modem_task, "modem", 64 * 1024, 20, 1);
+    ESP_LOGI(TAG, "after TX reserve and the engine task: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    ESP_ERROR_CHECK(host_net_ncm_start(0));  // also the netif layer and the default event loop, which Wi-Fi needs
+    ESP_LOGI(TAG, "after NCM: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    std::uint8_t mac[6] = {};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    static char name[16];
+    std::snprintf(name, sizeof name, "solo-%02x%02x", mac[4], mac[5]);
+    const esp_err_t now_err = link8k_espnow_start(&g_link, name, ESPNOW_CHANNEL);
+    if (now_err != ESP_OK) ESP_LOGE(TAG, "link8k: %s", esp_err_to_name(now_err));
+    // link8k starts disabled: carry audio, with its default jitter buffer, between stations on the same frequency
+    link8k_configure(&g_link, true, LINK8K_BUFFER_DEFAULT_MS, true);
+    ESP_LOGI(TAG, "after ESP-NOW: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    if (solo_led_start(SOLO_LED_DEFAULT_GPIO) != ESP_OK) ESP_LOGW(TAG, "status LED not started");
+    start_task(net_task, "host_net", 8 * 1024, 5, 0);
+    start_task(audio_task, "audio", 4 * 1024, 22, 0);
+    start_task(stats_task, "stats", 4 * 1024, 2, 0);
+    start_task(maint_task, "maint", 3 * 1024, 3, 0);
+}

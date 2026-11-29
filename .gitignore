@@ -1,0 +1,18 @@
+# ESP-IDF build artifacts
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+
+# Compiled desktop tools & Ragtime runtime state
+tools/solo_monitor
+tools/solo_monitor.old
+tools/*.conf.*
+
+# OS / editor
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

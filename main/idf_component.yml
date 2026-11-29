@@ -1,0 +1,4 @@
+## USB CDC-NCM for host_net (the user approved this dependency, 2026-11-28): Espressif's TinyUSB wrapper, Apache-2.0,
+## pulling TinyUSB (MIT). ESP-IDF 5.5 doesn't ship it; the component manager fetches it, dependencies.lock pins it.
+dependencies:
+  espressif/esp_tinyusb: "~1.7.0"

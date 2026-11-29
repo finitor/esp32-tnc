@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" width="980" height="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#16a34a"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="420" rx="14" fill="#f8fafc"/>
+
+  <!-- Title -->
+  <text x="28" y="34" font-size="18" font-weight="700" fill="#0f172a">Solo HF Modem DSP Pipeline (SoloEngineF, float32 @ 8 kHz)</text>
+  <text x="28" y="54" font-size="12" fill="#475569">Three complementary waveform families under one rate-adaptive ARQ &amp; KISS broadcast state machine</text>
+
+  <!-- TX Path Band -->
+  <rect x="24" y="72" width="932" height="148" rx="10" fill="#fff1f2" stroke="#fda4af" stroke-width="1.5"/>
+  <text x="38" y="92" font-size="12" font-weight="700" fill="#be123c">TRANSMIT PATH (Half-Duplex, Streaming 0.5 s Chunks)</text>
+
+  <rect x="38" y="106" width="160" height="96" rx="7" fill="#ffffff" stroke="#fda4af"/>
+  <text x="118" y="126" text-anchor="middle" font-size="11.5" font-weight="700" fill="#881337">ARQ / Broadcast</text>
+  <text x="118" y="143" text-anchor="middle" font-size="10" fill="#475569">18-rung rate ladder</text>
+  <text x="118" y="158" text-anchor="middle" font-size="10" fill="#475569">SNR &amp; fade adaptation</text>
+  <text x="118" y="173" text-anchor="middle" font-size="10" fill="#475569">CRC-16 + selective ACK</text>
+  <text x="118" y="188" text-anchor="middle" font-size="9.5" fill="#9f1239">BW500 or BW2300 cap</text>
+
+  <line x1="198" y1="154" x2="224" y2="154" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)"/>
+
+  <!-- 3 TX Encoders / Modulators -->
+  <rect x="228" y="104" width="212" height="30" rx="5" fill="#ffffff" stroke="#fb7185"/>
+  <text x="334" y="123" text-anchor="middle" font-size="10.5" font-weight="600" fill="#881337">SC-FDE: Binary LDPC → QPSK / 16QAM</text>
+
+  <rect x="228" y="139" width="212" height="30" rx="5" fill="#ffffff" stroke="#fb7185"/>
+  <text x="334" y="158" text-anchor="middle" font-size="10.5" font-weight="600" fill="#881337">CPM: GF(M) LDPC → 8/16/32-FSK</text>
+
+  <rect x="228" y="174" width="212" height="30" rx="5" fill="#ffffff" stroke="#fb7185"/>
+  <text x="334" y="193" text-anchor="middle" font-size="10.5" font-weight="600" fill="#881337">Tier-1 / CONNECT: Trellis / Polar</text>
+
+  <line x1="440" y1="154" x2="466" y2="154" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)"/>
+
+  <rect x="470" y="106" width="222" height="96" rx="7" fill="#ffffff" stroke="#fda4af"/>
+  <text x="581" y="126" text-anchor="middle" font-size="11.5" font-weight="700" fill="#881337">Streaming TX Conditioning</text>
+  <text x="581" y="143" text-anchor="middle" font-size="10" fill="#475569">4,000-sample chunks (±512 overlap)</text>
+  <text x="581" y="158" text-anchor="middle" font-size="10" fill="#475569">Iterative clip + 201-tap bandpass</text>
+  <text x="581" y="173" text-anchor="middle" font-size="10" fill="#475569">PEP-normalized (low PAPR: ~0.4–3.6 dB)</text>
+  <text x="581" y="188" text-anchor="middle" font-size="9.5" fill="#9f1239">Baseband decimation option for CPM</text>
+
+  <line x1="692" y1="154" x2="718" y2="154" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)"/>
+
+  <rect x="722" y="106" width="218" height="96" rx="7" fill="#ffffff" stroke="#fda4af"/>
+  <text x="831" y="126" text-anchor="middle" font-size="11.5" font-weight="700" fill="#881337">8 kHz PCM Output + PTT</text>
+  <text x="831" y="143" text-anchor="middle" font-size="10" fill="#475569">80 samples / 10 ms → TX SPSC Ring</text>
+  <text x="831" y="158" text-anchor="middle" font-size="10" fill="#475569">50 ms silent PTT lead-in (PAD_EDGE)</text>
+  <text x="831" y="173" text-anchor="middle" font-size="10" fill="#475569">Explicit per-block engine.ptt() flag</text>
+  <text x="831" y="188" text-anchor="middle" font-size="9.5" fill="#9f1239">Streams to link8k + :8302 monitor</text>
+
+  <!-- RX Path Band -->
+  <rect x="24" y="236" width="932" height="162" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.5"/>
+  <text x="38" y="256" font-size="12" font-weight="700" fill="#15803d">RECEIVE PATH (Paced Real-Time Detection &amp; Decoding Across 30 s Float32 Buffer)</text>
+
+  <rect x="722" y="270" width="218" height="114" rx="7" fill="#ffffff" stroke="#86efac"/>
+  <text x="831" y="290" text-anchor="middle" font-size="11.5" font-weight="700" fill="#14532d">8 kHz PCM Input</text>
+  <text x="831" y="308" text-anchor="middle" font-size="10" fill="#475569">link8k → RX SPSC Ring (1.28 s)</text>
+  <text x="831" y="324" text-anchor="middle" font-size="10" fill="#475569">30 s rolling float32 buffer (PSRAM)</text>
+  <text x="831" y="340" text-anchor="middle" font-size="10" fill="#475569">50 ms fast/floor carrier sense</text>
+  <text x="831" y="356" text-anchor="middle" font-size="10" fill="#475569">Muted during local TX</text>
+  <text x="831" y="372" text-anchor="middle" font-size="9.5" fill="#15803d">Zero-copy feed to all 3 detectors</text>
+
+  <line x1="722" y1="327" x2="696" y2="327" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arr-green)"/>
+
+  <!-- 3 RX Detectors -->
+  <rect x="444" y="270" width="248" height="34" rx="5" fill="#ffffff" stroke="#4ade80"/>
+  <text x="568" y="286" text-anchor="middle" font-size="10.5" font-weight="700" fill="#14532d">SC-FDE StreamDetectorF</text>
+  <text x="568" y="299" text-anchor="middle" font-size="9.5" fill="#475569">CFAR sync + MMSE FDE + Chase combining</text>
+
+  <rect x="444" y="310" width="248" height="34" rx="5" fill="#ffffff" stroke="#4ade80"/>
+  <text x="568" y="326" text-anchor="middle" font-size="10.5" font-weight="700" fill="#14532d">CPM Tracker + FindF + ReceiveF</text>
+  <text x="568" y="339" text-anchor="middle" font-size="9.5" fill="#475569">Goertzel tone bins + paced fine CFO/timing</text>
+
+  <rect x="444" y="350" width="248" height="34" rx="5" fill="#ffffff" stroke="#4ade80"/>
+  <text x="568" y="366" text-anchor="middle" font-size="10.5" font-weight="700" fill="#14532d">Tier-1 &amp; CONNECT Scanners</text>
+  <text x="568" y="379" text-anchor="middle" font-size="9.5" fill="#475569">Paced Viterbi trellis &amp; Polar decode (±25 Hz)</text>
+
+  <line x1="444" y1="327" x2="418" y2="327" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arr-green)"/>
+
+  <!-- Paced FEC Decoders -->
+  <rect x="228" y="270" width="186" height="114" rx="7" fill="#ffffff" stroke="#86efac"/>
+  <text x="321" y="290" text-anchor="middle" font-size="11.5" font-weight="700" fill="#14532d">Paced FEC Decoders</text>
+  <text x="321" y="308" text-anchor="middle" font-size="10" fill="#475569">SC-FDE: 6 LDPC layers/tick</text>
+  <text x="321" y="324" text-anchor="middle" font-size="10" fill="#475569">CPM: 3,000 GF(M) edges/tick</text>
+  <text x="321" y="340" text-anchor="middle" font-size="10" fill="#475569">Tier-1: 3 scan units/tick</text>
+  <text x="321" y="356" text-anchor="middle" font-size="10" fill="#475569">Table-accelerated phi(x)</text>
+  <text x="321" y="372" text-anchor="middle" font-size="9.5" fill="#15803d">Bounds worst-step latency</text>
+
+  <line x1="228" y1="327" x2="202" y2="327" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arr-green)"/>
+
+  <!-- RX Delivery -->
+  <rect x="38" y="270" width="160" height="114" rx="7" fill="#ffffff" stroke="#86efac"/>
+  <text x="118" y="290" text-anchor="middle" font-size="11.5" font-weight="700" fill="#14532d">Reassembly &amp; Host</text>
+  <text x="118" y="308" text-anchor="middle" font-size="10" fill="#475569">In-order ARQ byte stream</text>
+  <text x="118" y="324" text-anchor="middle" font-size="10" fill="#475569">OOO bitmap (16-CW mask)</text>
+  <text x="118" y="340" text-anchor="middle" font-size="10" fill="#475569">Broadcast fragmentation</text>
+  <text x="118" y="356" text-anchor="middle" font-size="10" fill="#475569">MER / fade → next rung</text>
+  <text x="118" y="372" text-anchor="middle" font-size="9.5" fill="#15803d">→ SoloHost → HostBridge</text>
+</svg>
