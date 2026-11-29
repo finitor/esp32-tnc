@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 
 namespace c1f {
 
@@ -223,9 +224,21 @@ Tracker::Tracker(const GridP& g) : g_(g), nb_(g.m + 2 * g.extra), SB_(g.T / 4) {
     // 160 symbols (3.2 s on c8r50), for a session's CONNECT scan every 2 s (proto/station; was 64, for LISTEN's 250 ms)
     cap_ = static_cast<std::size_t>((N_SYNC + g.n_data) * 4 + 4 * 160);
     ring_ = static_cast<float*>(big_alloc(cap_ * static_cast<std::size_t>(W) * sizeof(float)));
+    if (!ring_) throw std::bad_alloc();
 }
 
 Tracker::~Tracker() { big_free(ring_); }
+
+void Tracker::reset() {
+    std::fill(part_.begin(), part_.end(), 0.0f);
+    next_sb_ = 0;
+    warm_sb_ = 0;
+    b0_ = 0;
+    n_ = 0;
+    overflow_ = 0;
+    has_last = false;
+    last = {};
+}
 
 void Tracker::feed(std::span<const float> x, std::int64_t x0) {
     const auto t0 = now_ticks();

@@ -2266,11 +2266,24 @@ private:
 
     void reset_cpm_tracks() {
         for (const char* gname : {"c32r62", "c8r50", "c16r25"}) {
-            CpmState st;
-            st.track = std::make_unique<c1f::Tracker>(tracker_params(gname));
-            st.scanned = rx_origin_;
-            st.conn_scanned = rx_origin_;
-            cpm_[gname] = std::move(st);
+            auto& cs = cpm_[gname];
+            if (!cs.track) {
+                cs.track = std::make_unique<c1f::Tracker>(tracker_params(gname));
+            } else {
+                cs.track->reset();
+            }
+            cs.conn_scan.reset();
+            cs.conn_result.reset();
+            cs.find.reset();
+            cs.find_late = false;
+            cs.lock.reset();
+            cs.stream.reset();
+            cs.stream_fed = 0;
+            cs.abs_start = 0;
+            cs.abs_end = 0;
+            cs.abs_hdr_end = 0;
+            cs.scanned = rx_origin_;
+            cs.conn_scanned = rx_origin_;
         }
     }
 

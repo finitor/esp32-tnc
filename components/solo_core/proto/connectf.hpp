@@ -55,6 +55,8 @@ public:
     Tracker& operator=(const Tracker&) = delete;
     // x holds stream samples [x0, x0 + x.size()); computes rows for every new whole symbol.
     void feed(std::span<const float> x, std::int64_t x0);
+    // Reset streaming state in place without freeing/reallocating ring_.
+    void reset();
     // Drop rows starting before sample s.
     void drop_before(std::int64_t s);
     const float* row(std::int64_t b) const;  // nullptr if not held
