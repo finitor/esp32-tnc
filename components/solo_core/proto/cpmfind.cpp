@@ -370,17 +370,6 @@ bool HeaderReadF::step(std::span<const float> x, int max_rows, int max_cands) {
     return done_;
 }
 
-cpm::Header read_header_f(const cpm::Grid& g, std::span<const float> x, std::int64_t s0, double cfo, int copies) {
-    HeaderReadF h(g, s0, cfo, copies, false);
-    while (!h.step(x, 1 << 20, 1 << 20)) {}
-    return h.result();
-}
-
-cpm::Header coh_read_header_f(const cpm::Grid& g, std::span<const float> x, std::int64_t s0, double cfo, int copies) {
-    HeaderReadF h(g, s0, cfo, copies, true);
-    while (!h.step(x, 1 << 20, 1 << 20)) {}
-    return h.result();
-}
 
 namespace {
 // The front sync of a burst's layout (cpm::layout of stream_symbols), per grid: built once, not every search call
@@ -494,12 +483,6 @@ cpm::Detection detect_coarse_pick(const cpm::Grid& g, const c1f::Tracker& tr, st
     return best;
 }
 
-cpm::Detection detect_coarse_f(const cpm::Grid& g, const c1f::Tracker& tr, std::int64_t x0, std::int64_t a,
-                               std::int64_t b) {
-    CoarseAcc acc;
-    for (int ph = 0; ph < 4; ++ph) detect_coarse_phase(g, tr, x0, a, b, ph, acc);
-    return detect_coarse_pick(g, tr, x0, acc);
-}
 
 bool fine_needed(const cpm::Grid& g, const cpm::Detection& d, double floor,
                  std::optional<std::pair<std::int64_t, std::int64_t>> keep) {
@@ -577,18 +560,6 @@ bool FineF::step(std::span<const float> x, int max_points) {
     return done_;
 }
 
-cpm::Detection detect_fine_f(const cpm::Grid& g, std::span<const float> x, cpm::Detection best) {
-    FineF f(g, best);
-    while (!f.step(x, 1 << 20)) {}
-    return f.result();
-}
-
-cpm::Detection detect_f(const cpm::Grid& g, const c1f::Tracker& tr, std::span<const float> x, std::int64_t x0,
-                        std::int64_t a, std::int64_t b, double floor,
-                        std::optional<std::pair<std::int64_t, std::int64_t>> keep) {
-    const auto best = detect_coarse_f(g, tr, x0, a, b);
-    return fine_needed(g, best, floor, keep) ? detect_fine_f(g, x, best) : best;
-}
 
 FindF::FindF(const cpm::Grid& g, const c1f::Tracker& tr, std::int64_t x0, std::int64_t lo, std::int64_t hi, bool wait)
     : g_(&g), tr_(&tr), x0_(x0), lo_(lo), hi_(hi), wait_(wait) {}
@@ -689,19 +660,6 @@ bool FindF::step(std::span<const float> x) {
         }
     }
     return done_;
-}
-
-std::optional<cpm::Lock> late_lock_f(const cpm::Grid& g, std::span<const float> x, const cpm::Lock& cand) {
-    FindF f(g, cand);
-    while (!f.step(x)) {}
-    return f.result();
-}
-
-std::optional<cpm::Lock> find_f(const cpm::Grid& g, const c1f::Tracker& tr, std::span<const float> x, std::int64_t x0,
-                                std::int64_t lo, std::int64_t hi, bool wait) {
-    FindF f(g, tr, x0, lo, hi, wait);
-    while (!f.step(x)) {}
-    return f.result();
 }
 
 }  // namespace sff

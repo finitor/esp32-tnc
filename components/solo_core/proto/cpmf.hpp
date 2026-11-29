@@ -134,7 +134,6 @@ public:
     // control slot's coherent metric is the costly one: 162 ms finishes on the S3 at b2d1344).
     ReceivedF finish_head() const;
     void finish_slot(ReceivedF& r, int k) const;
-    std::int64_t end() const { return lock_.end; }
 
 private:
     const solo::cpm::Grid& g_;
@@ -153,9 +152,5 @@ struct MeasureF {
     std::vector<double> snr;
 };
 MeasureF measure_f(const solo::cpm::Grid& g, const Grid2<float>& E, int n_sym);
-
-// Not paced: RefineF run to its end (mac parity).
-std::pair<std::int64_t, double> refine_f(const solo::cpm::Grid& g, std::span<const float> x, std::int64_t s0, double cfo,
-                                         const solo::cpm::Spec& spec, int n_data, bool dup);
 
 }  // namespace sff

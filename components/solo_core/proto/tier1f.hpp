@@ -34,9 +34,6 @@ struct Result {
     double cfo = 0;
 };
 
-std::optional<Result> receive_multi_key(const GridC16& g, std::span<const float> x, std::int64_t lo, std::int64_t hi,
-                                        double cfo, std::span<const std::uint32_t> keys,
-                                        std::optional<double> threshold);
 
 inline constexpr double THRESH_1E6 = 27.66;
 
@@ -49,9 +46,7 @@ public:
          std::optional<double> threshold);
     ~Scan();
     Scan(Scan&&) noexcept;
-    Scan& operator=(Scan&&) noexcept;
     bool step(std::span<const float> x, int units);  // true once done
-    bool done() const;
     std::optional<Result> result() const;  // once done
 
 private:
@@ -59,11 +54,5 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Stage timers, summed over calls, in the clock's ticks (set now_ticks before use).
-struct Prof {
-    std::uint64_t subblock = 0, rows = 0, llr = 0, viterbi = 0;
-};
-extern Prof prof;
-extern std::uint64_t (*now_ticks)();
 
 }  // namespace t1f

@@ -16,9 +16,6 @@
 
 namespace t1f {
 
-Prof prof;
-static std::uint64_t zero_ticks() { return 0; }
-std::uint64_t (*now_ticks)() = zero_ticks;
 
 namespace {
 
@@ -350,9 +347,7 @@ struct Scan::Impl {
         if (ph < 0) {
             const int np0 = static_cast<int>((p.w_hi - p.w_lo) / T) + 1;
             const int nsb = (np0 + L) * 4 + 3;
-            const auto t0 = now_ticks();
             bins.compute(g, x, p.w_lo, nsb, f_try);
-            prof.subblock += now_ticks() - t0;
             ph = 0;
             return;
         }
@@ -360,20 +355,15 @@ struct Scan::Impl {
             const int np_p = static_cast<int>((p.w_hi - (p.w_lo + ph * SB)) / T) + 1;
             if (kpos < 0) {  // this phase's rows and tone LLRs: a unit of their own
                 const std::size_t rows = static_cast<std::size_t>(np_p + L);
-                auto t0 = now_ticks();
                 E.resize(rows * M);
                 scratch.resize(rows * M);
                 for (std::size_t r = 0; r < rows; ++r) bins.row_energy(ph + static_cast<int>(r) * 4, E.data() + r * M);
-                prof.rows += now_ticks() - t0;
-                t0 = now_ticks();
                 tone_llr(g, E.data(), rows, scratch.data());
-                prof.llr += now_ticks() - t0;
                 kpos = 0;
                 return;
             }
             // then a key's Viterbi a unit (a whole phase made 51 ms units on the S3, 2026-11-28)
             if (static_cast<std::size_t>(kpos) < p.kis.size()) {
-                const auto t0 = now_ticks();
                 const std::size_t ki = p.kis[static_cast<std::size_t>(kpos)];
                 float sc;
                 int msg, pos;
@@ -381,7 +371,6 @@ struct Scan::Impl {
                 const std::int64_t st = p.w_lo + ph * SB + static_cast<std::int64_t>(pos) * T;
                 if (p.track && sc > kb[ki]) kb[ki] = sc, ks[ki] = st;
                 if (sc > best.score) best = Result{ki, msg, sc, st, f_try};
-                prof.viterbi += now_ticks() - t0;
                 if (static_cast<std::size_t>(++kpos) < p.kis.size()) return;
             }
             kpos = -1;
@@ -436,27 +425,15 @@ Scan::Scan(const GridC16& g, std::int64_t lo, std::int64_t hi, double cfo, std::
 }
 Scan::~Scan() = default;
 Scan::Scan(Scan&&) noexcept = default;
-Scan& Scan::operator=(Scan&&) noexcept = default;
 
 bool Scan::step(std::span<const float> x, int units) {
     for (int u = 0; u < units && !impl_->done; ++u) impl_->unit(x);
     return impl_->done;
 }
 
-bool Scan::done() const { return impl_->done; }
-
 std::optional<Result> Scan::result() const {
     if (!impl_->done || !impl_->ok) return std::nullopt;
     return impl_->best;
-}
-
-std::optional<Result> receive_multi_key(const GridC16& g, std::span<const float> x, std::int64_t lo, std::int64_t hi,
-                                        double cfo, std::span<const std::uint32_t> keys,
-                                        std::optional<double> threshold) {
-    if (keys.empty()) return std::nullopt;
-    Scan s(g, lo, hi, cfo, keys, threshold);
-    while (!s.step(x, 1 << 20)) {}
-    return s.result();
 }
 
 }  // namespace t1f
