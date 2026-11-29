@@ -328,7 +328,7 @@ struct Scan::Impl {
     std::int64_t lo, hi;
     double cfo;
     std::optional<double> threshold;
-    std::vector<Trellis> tbs;
+    sff::int_vector<Trellis> tbs;
     Bins bins;
     std::vector<float> E, scratch;
     std::vector<Pass> passes;

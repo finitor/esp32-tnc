@@ -62,7 +62,9 @@ using ext_vector = std::vector<T, ExtAlloc<T>>;
 // The opposite: a hot working buffer that must not land in PSRAM (an FFT's strided access thrashes its cache:
 // s3/txcond, 2026-11-28). Internal RAM on the S3 (MALLOC_CAP_INTERNAL; any memory if that fails), malloc elsewhere.
 // The internal RAM an internal-preferring buffer must leave free (bytes): the rest of the system's share.
-inline constexpr std::size_t INT_FLOOR = 48 * 1024;
+// With static Wi-Fi TX/RX buffers + TRY_ALLOCATE_WIFI_LWIP, 32 KB leaves ample headroom while allowing
+// tier1f's 10 KB kernel and cpmfind's 10 KB scratch to stay in internal SRAM (Q13).
+inline constexpr std::size_t INT_FLOOR = 32 * 1024;
 
 template <typename T>
 struct IntAlloc {

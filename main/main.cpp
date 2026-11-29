@@ -144,6 +144,10 @@ void modem_task(void*) {
     auto eng = std::make_unique<sff::SoloEngineF>("N0CALL", ENGINE_CAP,
                                                   (static_cast<std::uint64_t>(esp_random()) << 32) | esp_random(), true);
     eng->set_max_cap(ENGINE_CAP);  // Ragtime asks for BW2300; this board keeps to 500 Hz
+    // Account for real board turnaround (AudioRings 500 ms TX ring + link8k 50 ms jitter buffer + chunk-0
+    // conditioning ~280 ms): with tlat=0, WAIT_CONN_ACK ran its final CFO=0 sweep at +3.96 s (hi_max=1.40 s)
+    // before the callee's CONNECT_ACK (+1.5-1.7 s start, +4.3-4.6 s end) even finished airing (Q13).
+    eng->set_tx_latency(0.5);
     solo::solo_host::SoloHost host(*eng);
     // broadcasts, as native's SoloModem (app/solo_modem.cpp): without them SoloHost dropped Ragtime's broadcast frames
     solo::solo_host::BroadcastPorts bcast(*eng, "fsk8r50-r1/3");

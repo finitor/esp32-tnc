@@ -1,44 +1,48 @@
-# ESP32-S3-DevKitC-1 (N16R8: 16 MB flash, 8 MB octal PSRAM)
 CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
-
-# Octal PSRAM at 80 MHz; route >=1 KB general allocations to PSRAM so hot DSP
-# buffers and Wi-Fi/USB DMA keep internal SRAM headroom.
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_SPEED_80M=y
-CONFIG_SPIRAM_IGNORE_NOTFOUND=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
-CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
-
-# C++ exceptions & FreeRTOS tick / main stack
-CONFIG_FREERTOS_HZ=1000
-CONFIG_COMPILER_CXX_EXCEPTIONS=y
-CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE=1024
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_ESP_TASK_WDT_INIT=n
 CONFIG_ESP_INT_WDT=n
-
-# Console on UART0 (COM jack); native USB jack carries TinyUSB CDC-NCM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+# plain allocations of 1 KB or more go to PSRAM first (4 KB left about 73 KB of caches internal: 868 B lowest); the hot
+# buffers ask for internal RAM themselves (IntAlloc,
+# the SC-FDE detector, TX conditioning): at 128 KB, cold tables and a tracker ring filled internal RAM (2026-11-28)
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_COMPILER_CXX_EXCEPTIONS=y
+# room to throw std::bad_alloc when memory runs out, so it can be caught and reported
+CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE=1024
+# PSRAM at 80 MHz (was 40; Neon, local-evidence/esp32-consult, Q2.3)
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+# the console on UART0 (the COM jack): the native USB jack carries the network (TinyUSB CDC-NCM)
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_TINYUSB_NET_MODE_NCM=y
-
-# Pin networking & USB tasks to Core 0 so Core 1 stays dedicated to the modem engine.
+CONFIG_LWIP_MAX_SOCKETS=16
+# core 1 is the engine's: the network stack's tasks stay on core 0 (lwIP unpinned answered rigctld 1.6 s late while
+# the engine ran a long step, 2026-11-28)
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
 CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y
-CONFIG_LWIP_MAX_SOCKETS=16
-
-# Trim Wi-Fi internal RAM for ESP-NOW-only operation (no AP/STA AMPDU needed).
+# Wi-Fi and lwIP take their dynamic buffers from PSRAM: with Ragtime's broadcast group open the engine left 3-8 KB of
+# internal RAM, every ESP-NOW send failed and a 24 s broadcast arrived as ~300 of its ~2400 packets (2026-11-29)
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# internal RAM kept from the engine (2026-11-29: with Ragtime's broadcast group open it took all but 16 B): a bigger pool
+# only internal-only/DMA requests may use, and plain allocations of 128 B or more go to PSRAM (proto/ext_alloc.hpp's
+# IntAlloc also leaves INT_FLOOR free)
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+# Wi-Fi's TX buffers allocated once at boot (Neon's Q12, EXPERIMENTS.md): the dynamic ~1.6 KB buffer per packet failed
+# on fragmented internal RAM and every ESP-NOW send failed. ESP-NOW needs neither A-MPDU nor Wi-Fi code in IRAM;
+# turning them off returns internal RAM. Dynamic RX buffers come from PSRAM (TRY_ALLOCATE_WIFI_LWIP).
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=6
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
 CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
-CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM=1
