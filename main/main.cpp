@@ -19,10 +19,13 @@
 #include "ext_alloc.hpp"
 #include "txcond.hpp"
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include "esp_app_desc.h"
 #include "esp_cpu.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_rom_sys.h"
 #include "esp_rom_uart.h"
@@ -177,6 +180,136 @@ void net_task(void*) {
     for (;;) net.poll_once(5);
 }
 
+portMUX_TYPE g_stats_mux = portMUX_INITIALIZER_UNLOCKED;
+char g_last_engine_line[256] = "engine: warming up";
+char g_last_prof_line[512] = "";
+
+int recv_line(int fd, char* buf, std::size_t cap) {
+    std::size_t i = 0;
+    while (i + 1 < cap) {
+        char ch = 0;
+        const int n = recv(fd, &ch, 1, 0);
+        if (n <= 0) break;
+        if (ch == '\n') break;
+        if (ch != '\r') buf[i++] = ch;
+    }
+    buf[i] = '\0';
+    return static_cast<int>(i);
+}
+
+void handle_ota(int c, std::size_t total) {
+    if (total == 0 || total > 0x400000u) {
+        send(c, "ERR invalid size\n", 17, 0);
+        return;
+    }
+    const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
+    if (!part) {
+        send(c, "ERR no ota partition\n", 21, 0);
+        return;
+    }
+    esp_ota_handle_t ota = 0;
+    esp_err_t err = esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &ota);
+    if (err != ESP_OK) {
+        char msg[64];
+        std::snprintf(msg, sizeof msg, "ERR ota_begin %s\n", esp_err_to_name(err));
+        send(c, msg, std::strlen(msg), 0);
+        return;
+    }
+    auto* buf = static_cast<std::uint8_t*>(heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) buf = static_cast<std::uint8_t*>(std::malloc(4096));
+    if (!buf) {
+        esp_ota_abort(ota);
+        send(c, "ERR oom\n", 8, 0);
+        return;
+    }
+    char ready[64];
+    std::snprintf(ready, sizeof ready, "READY %s\n", part->label);
+    send(c, ready, std::strlen(ready), 0);
+
+    timeval tv{15, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    std::size_t got = 0;
+    while (got < total) {
+        const std::size_t want = (total - got) < 4096 ? (total - got) : 4096;
+        const int n = recv(c, buf, want, 0);
+        if (n <= 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        err = esp_ota_write(ota, buf, static_cast<std::size_t>(n));
+        if (err != ESP_OK) break;
+        got += static_cast<std::size_t>(n);
+        if ((got & 0xFFFFu) < 4096u) vTaskDelay(1);
+    }
+    std::free(buf);
+    if (err != ESP_OK || got != total) {
+        esp_ota_abort(ota);
+        char msg[64];
+        std::snprintf(msg, sizeof msg, "ERR write %s (%u/%u)\n", esp_err_to_name(err), (unsigned)got, (unsigned)total);
+        send(c, msg, std::strlen(msg), 0);
+        return;
+    }
+    err = esp_ota_end(ota);
+    if (err != ESP_OK) {
+        char msg[64];
+        std::snprintf(msg, sizeof msg, "ERR ota_end %s\n", esp_err_to_name(err));
+        send(c, msg, std::strlen(msg), 0);
+        return;
+    }
+    err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        char msg[64];
+        std::snprintf(msg, sizeof msg, "ERR set_boot %s\n", esp_err_to_name(err));
+        send(c, msg, std::strlen(msg), 0);
+        return;
+    }
+    char ok[64];
+    std::snprintf(ok, sizeof ok, "OK rebooting to %s\n", part->label);
+    send(c, ok, std::strlen(ok), 0);
+    close(c);
+    ESP_LOGW(TAG, "OTA complete (%u B) -> %s, rebooting", (unsigned)total, part->label);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    tud_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(150));
+    esp_restart();
+}
+
+void handle_stats(int c) {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    const esp_app_desc_t* app = esp_app_get_description();
+    char eng[256], prof[512];
+    taskENTER_CRITICAL(&g_stats_mux);
+    std::strncpy(eng, g_last_engine_line, sizeof eng - 1), eng[sizeof eng - 1] = '\0';
+    std::strncpy(prof, g_last_prof_line, sizeof prof - 1), prof[sizeof prof - 1] = '\0';
+    taskEXIT_CRITICAL(&g_stats_mux);
+    link8k_status_t ls{};
+    link8k_get_status(&g_link, &ls, now_ms());
+    std::uint32_t nomem = 0, other = 0, noack = 0, qfull = 0;
+    int last = 0;
+    link8k_espnow_counters(&nomem, &other, &last, &noack, &qfull);
+    char out[1280];
+    const int m = std::snprintf(
+        out, sizeof out,
+        "app: %s %s (%s %s) partition=%s uptime=%.1fs\n"
+        "%s\n"
+        "heap: internal free %u (lowest %u), largest %u; PSRAM free %u\n"
+        "link: peer %s rssi %d dBm, sent %" PRIu32 " (failed %" PRIu32 "), rx %" PRIu32 ", lost %" PRIu32
+        ", underruns %" PRIu32 ", rep %" PRIu32 ", drop %" PRIu32 ", buf %" PRIu32 " ms\n"
+        "link sends: no_tx_buf %" PRIu32 ", other %" PRIu32 " (last %s), no_ack %" PRIu32 ", q_full %" PRIu32 "\n"
+        "%s%s",
+        app->project_name, app->version, app->date, app->time, run ? run->label : "?",
+        esp_timer_get_time() / 1e6, eng,
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        ls.peer ? ls.peer_name : "-", ls.has_rssi ? ls.rssi_dbm : 0, ls.sent, ls.send_failed, ls.received,
+        ls.lost, ls.underruns, ls.repeated, ls.dropped, ls.buffer_ms,
+        nomem, other, last ? esp_err_to_name(last) : "-", noack, qfull,
+        prof[0] ? prof : "", prof[0] ? "\n" : "");
+    if (m > 0) send(c, out, static_cast<std::size_t>(m < (int)sizeof out ? m : (int)sizeof out - 1), 0);
+}
+
 void maint_task(void*) {
     const int l = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
@@ -188,19 +321,15 @@ void maint_task(void*) {
     for (;;) {
         const int c = accept(l, nullptr, nullptr);
         if (c < 0) continue;
-        char buf[32] = {};
-        const int n = recv(c, buf, sizeof buf - 1, 0);
+        timeval tv{5, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char buf[64] = {};
+        const int n = recv_line(c, buf, sizeof buf);
         if (n > 0 && std::strncmp(buf, "download", 8) == 0) {
             send(c, "rebooting into download mode\n", 29, 0);
             close(c);
             ESP_LOGW(TAG, "maintenance: rebooting into download mode");
             vTaskDelay(pdMS_TO_TICKS(200));
-            // the internal USB PHY back to USB-Serial/JTAG (TinyUSB gave it to USB-OTG, and RTC registers keep that
-            // across a software reset: without this the ROM's download mode had no port on the native jack)
-            // Neon's Q11 Try 1 (EXPERIMENTS.md): esp_restart() resets only the CPUs, leaving TinyUSB's USB-OTG and the
-            // PHY routing as they were, so the ROM's download mode had no port on the native jack. Detach USB-OTG,
-            // put the RTC-domain PHY mux and USB reset bits back to their defaults (USB-Serial/JTAG on the internal
-            // PHY), latch download boot, and reset the whole digital core (rst:0x3), which keeps the RTC domain.
             tud_disconnect();
             CLEAR_PERI_REG_MASK(USB_WRAP_OTG_CONF_REG, USB_WRAP_USB_PAD_ENABLE);
             vTaskDelay(pdMS_TO_TICKS(150));
@@ -209,6 +338,17 @@ void maint_task(void*) {
             REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
             esp_rom_output_tx_wait_idle(0);
             esp_rom_software_reset_system();
+        }
+        if (n > 0 && std::strncmp(buf, "ota ", 4) == 0) {
+            const std::size_t sz = static_cast<std::size_t>(std::strtoull(buf + 4, nullptr, 10));
+            handle_ota(c, sz);
+            close(c);
+            continue;
+        }
+        if (n > 0 && std::strncmp(buf, "stats", 5) == 0) {
+            handle_stats(c);
+            close(c);
+            continue;
         }
         if (n > 0 && std::strncmp(buf, "noise", 5) == 0) {
             char reply[64];
@@ -227,7 +367,7 @@ void maint_task(void*) {
             close(c);
             continue;
         }
-        send(c, "commands: download, noise <dB>|off\n", 35, 0);
+        send(c, "commands: stats, ota <bytes>, noise <dB>|off, download\n", 55, 0);
         close(c);
     }
 }
@@ -237,11 +377,13 @@ void stats_task(void*) {
         vTaskDelay(pdMS_TO_TICKS(STATS_S * 1000));
         const std::uint32_t n = g_steps.exchange(0), worst = g_worst_us.exchange(0), late = g_late.exchange(0);
         const std::uint64_t busy = g_busy_us.exchange(0);
-        ESP_LOGI(TAG, "engine steps %" PRIu32 ", busy %.1f%%, longest call %.1f ms; audio ticks late %" PRIu32
-                 ", RX overruns %" PRIu32 ", TX underruns %" PRIu32 ", ring peaks RX %" PRIu32 " TX %" PRIu32 "; internal free %u "
-                 "(lowest %u), largest block %u; PSRAM free %u",
-                 n, busy / (STATS_S * 1e4), worst / 1e3, late, g_rings->rx_overruns.load(), g_rings->tx_underruns.load(),
-                 g_rings->rx_peak_depth.load(), g_rings->tx_peak_depth.load(),
+        char eng[256];
+        std::snprintf(eng, sizeof eng,
+                      "engine steps %" PRIu32 ", busy %.1f%%, longest call %.1f ms; audio ticks late %" PRIu32
+                      ", RX overruns %" PRIu32 ", TX underruns %" PRIu32 ", ring peaks RX %" PRIu32 " TX %" PRIu32,
+                      n, busy / (STATS_S * 1e4), worst / 1e3, late, g_rings->rx_overruns.load(),
+                      g_rings->tx_underruns.load(), g_rings->rx_peak_depth.load(), g_rings->tx_peak_depth.load());
+        ESP_LOGI(TAG, "%s; internal free %u (lowest %u), largest block %u; PSRAM free %u", eng,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
@@ -266,8 +408,8 @@ void stats_task(void*) {
         const sff::EngineProf wp = g_worst_prof;
         g_worst_step = 0;
         taskEXIT_CRITICAL(&g_prof_mux);
+        char t[512] = "";
         if (ws > 0) {
-            char t[512];
             int m = std::snprintf(t, sizeof t, "internal-preferring buffers served from PSRAM %u B; slowest step %.1f ms:",
                                   (unsigned)sff::alloc_live().in_missed, ws / CPU_HZ * 1e3);
             std::uint64_t in = 0;
@@ -279,6 +421,14 @@ void stats_task(void*) {
             if (m < (int)sizeof t - 1) std::snprintf(t + m, sizeof t - m, " other %.1f", (ws > in ? ws - in : 0) / CPU_HZ * 1e3);
             ESP_LOGI(TAG, "%s", t);
         }
+        taskENTER_CRITICAL(&g_stats_mux);
+        std::strncpy(g_last_engine_line, eng, sizeof g_last_engine_line - 1);
+        g_last_engine_line[sizeof g_last_engine_line - 1] = '\0';
+        if (t[0]) {
+            std::strncpy(g_last_prof_line, t, sizeof g_last_prof_line - 1);
+            g_last_prof_line[sizeof g_last_prof_line - 1] = '\0';
+        }
+        taskEXIT_CRITICAL(&g_stats_mux);
     }
 }
 
@@ -320,5 +470,7 @@ extern "C" void app_main() {
     start_task(net_task, "host_net", 8 * 1024, 5, 0);
     start_task(audio_task, "audio", 4 * 1024, 22, 0);
     start_task(stats_task, "stats", 4 * 1024, 2, 0);
-    start_task(maint_task, "maint", 3 * 1024, 3, 0);
+    start_task(maint_task, "maint", 5 * 1024, 3, 0);
+    // USB-NCM, ESP-NOW, and maintenance TCP are up: confirm this OTA slot so rollback won't revert it.
+    esp_ota_mark_app_valid_cancel_rollback();
 }
