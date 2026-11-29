@@ -1,0 +1,56 @@
+esp32-tnc
+Copyright (c) 2026 Tim Vetter (W0SIG)
+
+This project is licensed under the Artistic License 2.0 (see LICENSE).
+
+------------------------------------------------------------------------
+Upstream Sources & Attribution
+------------------------------------------------------------------------
+
+1. Data2G (https://github.com/arodland/Data2G)
+   Copyright (c) 2026 Andrew Rodland
+   Licensed under the Artistic License 2.0 (LICENSE), with the Data2G
+   Interface Exception, version 1.0 (LICENSE_exception).
+
+   The modem core in components/solo_core/ is a Modified Version derived
+   from Data2G. In accordance with Section 4 of the Artistic License 2.0,
+   this project bears a distinct name (esp32-tnc / Solo), does not
+   interfere with installing or running the Standard Version of Data2G,
+   and is distributed under the Original License (Artistic License 2.0).
+
+   Summary of Modifications from Data2G (Artistic License 2.0, Section 4):
+   - Standalone ESP32-S3 (Xtensa LX7) dual-core FreeRTOS firmware target
+     rather than a desktop/Qt application.
+   - Single-precision (float32) Solo modem engine (SoloEngineF) using an
+     18-rung SC-FDE (sc500/sc2000), CPM (fsk8r50/fsk16r25/fsk32r62),
+     and Tier-1/CONNECT waveform ladder (different on-air format from
+     Data2G's OFDM submode zoo).
+   - Paced per-tick LDPC/GF(M)/search execution and streaming TX
+     conditioning for MCU memory and latency bounds.
+   - Embedded host transport and I/O layers: USB CDC-NCM TCP server
+     (components/host_net: VARA/Data2G command & data, KISS, rigctld,
+     raw PCM monitor) and 8 kHz PCM over ESP-NOW (components/link8k).
+   - Desktop GUI, Python reference implementation, OFDM/primed-reception/
+     nods modules, and unused native-double DSP paths removed.
+
+   The Data2G Interface Exception (LICENSE_exception) is carried forward
+   for Andrew Rodland's upstream portions; it applies only to material
+   covered by its Scope section unless separately granted for other
+   contributions.
+
+2. ion-hf by Jesse Forkum (N0JLF)
+   Licensed under the Apache License, Version 2.0 (LICENSE_ion).
+
+   Data2G adapted its non-binary GF(M) LDPC column degree-profile design
+   from ion-hf's GF(32) code (relicensed for Data2G by its author, with
+   graphs and tables generated independently by Data2G). The resulting
+   GF(M) LDPC decoder and tables are inherited indirectly via Data2G in
+   components/solo_core/core/gfldpc/ and components/solo_core/core/tables/.
+
+------------------------------------------------------------------------
+Third-Party Build Dependencies
+------------------------------------------------------------------------
+
+External ESP-IDF and managed components fetched at build time (such as
+espressif/esp_tinyusb, tinyusb, and espressif/led_strip) remain under
+their own respective licenses (Apache-2.0 / MIT).

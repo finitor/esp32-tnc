@@ -178,3 +178,12 @@ clang -O2 -Wall -Wextra tools/solo_monitor.c -framework AudioToolbox -o tools/so
 - [x] USB CDC-NCM + VARA/Data2G/KISS/`rigctld` + `:8302` live audio monitor verified on ESP32-S3 hardware
 - [x] Two-board ESP-NOW QSO bring-up with Ragtime over USB-NCM
 - [ ] I2S audio codec + real HF transceiver PTT/CAT backend
+
+## License & Attribution
+
+`esp32-tnc` is licensed under the **Artistic License 2.0** ([`LICENSE`](LICENSE)).
+
+- **Data2G:** The modem core in `components/solo_core/` is a modified derivative of [Data2G](https://github.com/arodland/Data2G) by Andrew Rodland (Artistic License 2.0 with the [Data2G Interface Exception v1.0](LICENSE_exception)).
+- **ion-hf:** Non-binary GF(M) LDPC column degree-profile design inherited indirectly via Data2G from `ion-hf` by Jesse Forkum (N0JLF), distributed under the [Apache License 2.0](LICENSE_ion).
+
+See [`NOTICE`](NOTICE) for full copyright notices, upstream attributions, and the Artistic License 2.0 Section 4 summary of modifications from Data2G.
