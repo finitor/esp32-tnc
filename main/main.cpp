@@ -25,10 +25,13 @@
 #include <unistd.h>
 
 #include "esp_app_desc.h"
-#include "esp_cpu.h"
 #include "esp_attr.h"
+#include "esp_cpu.h"
+#include "esp_debug_helpers.h"
 #include "esp_ota_ops.h"
+#include "esp_private/panic_internal.h"
 #include "esp_system.h"
+#include "xtensa/xtensa_context.h"
 #include "esp_rom_sys.h"
 #include "esp_rom_uart.h"
 #include "soc/rtc_cntl_reg.h"
@@ -76,24 +79,60 @@ constexpr std::uint32_t CRASH_MAGIC = 0xC0DEF00Du;
 RTC_NOINIT_ATTR std::uint32_t g_crash_magic;
 RTC_NOINIT_ATTR char g_crash_msg[128];
 
-constexpr std::uint32_t PANIC_LOG_MAGIC = 0xDEAD5010u;
-constexpr std::uint32_t PANIC_LOG_CAP = 2048;
-RTC_NOINIT_ATTR std::uint32_t g_panic_magic;
-RTC_NOINIT_ATTR std::uint32_t g_panic_len;
-RTC_NOINIT_ATTR char g_panic_log[PANIC_LOG_CAP];
-char g_prev_panic_log[PANIC_LOG_CAP] = "no panic captured\n";
+constexpr std::uint32_t PANIC_SNAP_MAGIC = 0xDEAD5011u;
+struct PanicSnap {
+    std::uint32_t magic;
+    int core;
+    int exc;
+    std::uint32_t pc, exccause, excvaddr, a0, sp;
+    std::uint32_t bt_pc[12];
+    int bt_n;
+    char reason[80];
+    char desc[80];
+};
+RTC_NOINIT_ATTR PanicSnap g_panic_snap;
+EXT_RAM_BSS_ATTR char g_prev_panic_log[1024];
 
-extern "C" void __real_panic_print_char(const char c);
-extern "C" void IRAM_ATTR __wrap_panic_print_char(const char c) {
-    if (g_panic_magic != PANIC_LOG_MAGIC) {
-        g_panic_magic = PANIC_LOG_MAGIC;
-        g_panic_len = 0;
+static void IRAM_ATTR copy_str_safe(char* dst, std::size_t cap, const char* src) {
+    std::size_t i = 0;
+    if (src) {
+        while (i + 1 < cap && src[i]) dst[i] = src[i], ++i;
     }
-    if (g_panic_len < PANIC_LOG_CAP - 1) {
-        g_panic_log[g_panic_len++] = c;
-        g_panic_log[g_panic_len] = '\0';
+    dst[i] = '\0';
+}
+
+extern "C" void __real_esp_panic_handler(panic_info_t* info);
+extern "C" void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t* info) {
+    if (info) {
+        g_panic_snap.magic = PANIC_SNAP_MAGIC;
+        g_panic_snap.core = info->core;
+        g_panic_snap.exc = static_cast<int>(info->exception);
+        g_panic_snap.pc = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(info->addr));
+        g_panic_snap.exccause = 0;
+        g_panic_snap.excvaddr = 0;
+        g_panic_snap.a0 = 0;
+        g_panic_snap.sp = 0;
+        g_panic_snap.bt_n = 0;
+        copy_str_safe(g_panic_snap.reason, sizeof g_panic_snap.reason,
+                      (g_panic_abort && g_panic_abort_details) ? g_panic_abort_details : info->reason);
+        copy_str_safe(g_panic_snap.desc, sizeof g_panic_snap.desc, info->description);
+        if (info->frame) {
+            const auto* f = static_cast<const XtExcFrame*>(info->frame);
+            g_panic_snap.pc = static_cast<std::uint32_t>(f->pc);
+            g_panic_snap.exccause = static_cast<std::uint32_t>(f->exccause);
+            g_panic_snap.excvaddr = static_cast<std::uint32_t>(f->excvaddr);
+            g_panic_snap.a0 = static_cast<std::uint32_t>(f->a0);
+            g_panic_snap.sp = static_cast<std::uint32_t>(f->a1);
+            esp_backtrace_frame_t stk = {.pc = static_cast<uint32_t>(f->pc), .sp = static_cast<uint32_t>(f->a1),
+                                         .next_pc = static_cast<uint32_t>(f->a0), .exc_frame = nullptr};
+            g_panic_snap.bt_pc[g_panic_snap.bt_n++] = stk.pc;
+            while (g_panic_snap.bt_n < 12 && stk.next_pc != 0) {
+                if (!esp_backtrace_get_next_frame(&stk)) break;
+                g_panic_snap.bt_pc[g_panic_snap.bt_n++] = stk.pc;
+            }
+        }
     }
-    __real_panic_print_char(c);
+    __real_esp_panic_handler(info);
 }
 
 // the engine task's timing since the last stats line (core 1 writes, the stats task reads and resets): steps, the
@@ -505,15 +544,26 @@ TaskHandle_t start_task(TaskFunction_t fn, const char* name, std::uint32_t stack
 }
 
 extern "C" void app_main() {
+    std::snprintf(g_prev_panic_log, sizeof g_prev_panic_log, "no panic captured\n");
     if (esp_reset_reason() == ESP_RST_POWERON) {
         g_crash_magic = 0;
-        g_panic_magic = 0;
-        g_panic_len = 0;
-    } else if (g_panic_magic == PANIC_LOG_MAGIC && g_panic_len > 0 && g_panic_len < PANIC_LOG_CAP) {
-        std::memcpy(g_prev_panic_log, g_panic_log, g_panic_len);
-        g_prev_panic_log[g_panic_len] = '\0';
-        g_panic_magic = 0;
-        g_panic_len = 0;
+        g_panic_snap.magic = 0;
+    } else if (g_panic_snap.magic == PANIC_SNAP_MAGIC) {
+        int m = std::snprintf(g_prev_panic_log, sizeof g_prev_panic_log,
+                              "core=%d exc=%d reason=%s desc=%s\npc=0x%08lx exccause=%lu excvaddr=0x%08lx a0=0x%08lx sp=0x%08lx\nbacktrace:",
+                              g_panic_snap.core, g_panic_snap.exc, g_panic_snap.reason, g_panic_snap.desc,
+                              (unsigned long)g_panic_snap.pc, (unsigned long)g_panic_snap.exccause,
+                              (unsigned long)g_panic_snap.excvaddr, (unsigned long)g_panic_snap.a0,
+                              (unsigned long)g_panic_snap.sp);
+        for (int i = 0; i < g_panic_snap.bt_n && i < 12 && m > 0 && m < (int)sizeof g_prev_panic_log - 14; ++i) {
+            m += std::snprintf(g_prev_panic_log + m, sizeof g_prev_panic_log - (std::size_t)m,
+                               " 0x%08lx", (unsigned long)g_panic_snap.bt_pc[i]);
+        }
+        if (m > 0 && m < (int)sizeof g_prev_panic_log - 2) {
+            g_prev_panic_log[m++] = '\n';
+            g_prev_panic_log[m] = '\0';
+        }
+        g_panic_snap.magic = 0;
     }
     ESP_LOGI(TAG, "start: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     // The big internal blocks first, before USB and Wi-Fi split internal RAM up: TX conditioning's FFT work buffer
