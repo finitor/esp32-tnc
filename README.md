@@ -9,9 +9,25 @@ It runs **Solo**, a novel small-footprint HF modem combining Single-Carrier Freq
   <em>Two $10 ESP32-S3 boards working a 5 cm DX path, exchanging 8 kHz Solo HF-modem audio over the air via ESP-NOW while serving a VARA/Data2G/KISS TNC over a USB-C cable</em>
 </p>
 
+## Table of Contents
+
+- [Why Build This?](#why-build-this)
+- [Hardware Target & Board Specifications](#hardware-target--board-specifications)
+- [System Architecture](#system-architecture)
+- [The Solo HF Modem Engine](#the-solo-hf-modem-engine)
+- [Software Component Footprints](#software-component-footprints)
+- [Repository Organization](#repository-organization)
+- [Building & Flashing (ESP-IDF v5.5+)](#building--flashing-esp-idf-v55)
+- [Connecting a Host Client](#connecting-a-host-client)
+- [Listening to Live Modem Audio on macOS](#listening-to-live-modem-audio-on-macos)
+- [FAQ](#faq)
+- [Status & Roadmap](#status--roadmap)
+- [Use of AI](#use-of-ai)
+- [License & Attribution](#license--attribution)
+
 ## Why Build This?
 
-Most modern HF digital modes run their DSP on a laptop or Raspberry Pi and treat the radio interface as a USB sound card. `esp32-tnc` puts the entire HF modem into an inexpensive (~$10) dual-core MCU so any computer, tablet, or phone can plug in over a single USB-C cable and speak standard TCP/IP TNC protocols (VARA-compatible command/data, KISS, and Hamlib `rigctld`).
+Most modern HF digital modes run their DSP on a laptop or Raspberry Pi and treat the radio interface as a USB sound card. `esp32-tnc` puts the entire HF modem into an inexpensive (~$10) dual-core MCU so any computer, tablet, or phone can plug in over a single USB-C cable and speak standard TCP/IP TNC protocols (VARA- and Data2G-compatible command/data, KISS, and Hamlib `rigctld`).
 
 ---
 
@@ -176,6 +192,23 @@ Stream live TX + RX modem audio straight to your Mac's speaker over `:8302` with
 clang -O2 -Wall -Wextra tools/solo_monitor.c -framework AudioToolbox -o tools/solo_monitor
 ./tools/solo_monitor <board-ip>        # default port 8302, --gain 0.5
 ```
+
+## FAQ
+
+**Q. Can I ditch the soft modem I’m currently running on my Mac/PC/phone for this?**  
+A. Probably not, unless you have a lot of time on your hands. The modes are capped at 500Hz in a code header to keep from saturating the wee ESP32 core which has approximately 1/900 the throughput of a MacBook M1 core.
+
+**Q. How is it with disturbed conditions like noise and fading?**  
+A. SC-FDE seems to have some theoretical advantages in this regard over legacy modes like OFDM, but the modem has never been run through disturbed condition simulations, or ever to the author’s knowledge connected to a HF radio. This implementation was optimized for footprint and compute tractability on ESP32-class MCUs, not for real-world radio performance.
+
+**Q. Should I buy the exact board hardware you document here?**  
+A. No! Off-brand ESP32 boards have notoriously bad quality control and you might have to go through several units before you find one that deals with its memory and processor being stretched to the limits for long periods by this modem. The author has had good experiences with Espressif and Waveshare boards but ymmv.
+
+**Q. I have a ESP32-C3, will it work?**  
+A. Almost certainly not, an ESP32-S3 with 8 MB RAM is probably the floor requirement.
+
+**Q. Can I hook this straight to my radio without hardware modifications?**  
+A. It depends. The cheapest ESP32 boards don’t come with USB sound card interfaces, so you would probably have to add one to USB connect to your transceiver or Digirig. However there are upmarket ESP32 boards that have very capable audio stages, so if you have one of these, it might not take much modification!
 
 ## Status & Roadmap
 
