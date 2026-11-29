@@ -4,6 +4,11 @@ An experimental, standalone HF digital TNC (Terminal Node Controller) running on
 
 It runs **Solo**, a novel small-footprint HF modem combining Single-Carrier Frequency-Domain Equalization (**SC-FDE**) with Continuous-Phase FSK (**CPM**) and low-SNR trellis signaling. Modulation, demodulation, forward error correction, rate-adaptive ARQ sessions, KISS group broadcasts, and TCP/IP host services all run directly on the microcontroller.
 
+<p align="center">
+  <img src="docs/tncs-talking.jpg" alt="Two ESP32-S3-DevKitC-1 boards exchanging Solo HF-modem audio over ESP-NOW" width="640"><br>
+  <em>Two $10 ESP32-S3 boards working a 5 cm DX path, exchanging 8 kHz Solo HF-modem audio over the air via ESP-NOW while serving a VARA/Data2G/KISS TNC over a USB-C cable</em>
+</p>
+
 ## Why Build This?
 
 Most modern HF digital modes run their DSP on a laptop or Raspberry Pi and treat the radio interface as a USB sound card. `esp32-tnc` puts the entire HF modem into an inexpensive (~$10) dual-core MCU so any computer, tablet, or phone can plug in over a single USB-C cable and speak standard TCP/IP TNC protocols (VARA-compatible command/data, KISS, and Hamlib `rigctld`).
