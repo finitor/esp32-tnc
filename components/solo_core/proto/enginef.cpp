@@ -163,8 +163,6 @@ scfde::ReceiveResult scfde_receive(const sff::StreamDetectorF& det, const scfde:
 constexpr double FS = static_cast<double>(config::FS);
 constexpr double TURN_S = 0.40;
 constexpr std::int64_t REPLY_WINDOW_HI = 16000;
-constexpr double RESYNC_OFFSET_S = 0.25;
-constexpr int RESYNC_CFO_STEPS = 1;
 constexpr int CPM_STEP_UP_STREAK = 2;
 constexpr int CPM_STEP_UP_BACKOFF_MAX = 3;
 constexpr int PAD_EDGE = static_cast<int>(0.05 * FS);
@@ -316,17 +314,15 @@ int rung_cw_payload_bytes(int rung) {
     return codes::spec(*cpm::spec(r.name)).payload_bytes;
 }
 
-int rung_multi_hdr_bytes(int rung, bool continuing = false) {
-    // Simulator: SC-FDE (tx_off:2, peer_ack:2, my_rx_mask:2) = 6; CPM (tx_off:2, peer_ack:2) = 4.
-    // Continuing: adds 2-byte exact data_len (8 for SC-FDE, 6 for CPM) since sc2000-64l-r3/4 holds >255 B/CW.
-    const int base = LADDER[static_cast<std::size_t>(rung)].is_scfde ? 6 : 4;
-    return continuing ? (base + 2) : base;
+int rung_multi_hdr_bytes(int rung) {
+    // Continuing: SC-FDE (tx_off:2, peer_ack:2, my_rx_mask:2, data_len:2) = 8; CPM (tx_off:2, peer_ack:2, data_len:2) = 6.
+    return LADDER[static_cast<std::size_t>(rung)].is_scfde ? 8 : 6;
 }
 
 std::vector<std::uint64_t> select_tx_offsets(int rung, std::uint64_t tx_written, std::uint64_t tx_ack_bytes,
-                                             std::uint16_t peer_rx_mask, int peer_ack_rung, bool continuing = false) {
+                                             std::uint16_t peer_rx_mask, int peer_ack_rung) {
     const auto& r = LADDER[static_cast<std::size_t>(rung)];
-    const int net_pb = std::max(1, rung_cw_payload_bytes(rung) - rung_multi_hdr_bytes(rung, continuing));
+    const int net_pb = std::max(1, rung_cw_payload_bytes(rung) - rung_multi_hdr_bytes(rung));
     const std::uint16_t mask = (peer_ack_rung == rung) ? peer_rx_mask : 0U;
     std::vector<std::uint64_t> offs;
     offs.reserve(static_cast<std::size_t>(r.max_cw));
@@ -340,19 +336,17 @@ std::vector<std::uint64_t> select_tx_offsets(int rung, std::uint64_t tx_written,
     return offs;
 }
 
-int choose_n_cw(int rung, std::size_t rem_bytes, bool multi_burst, bool continuing = false) {
+int choose_n_cw(int rung, std::size_t rem_bytes) {
     const auto& r = LADDER[static_cast<std::size_t>(rung)];
-    if (!multi_burst) return r.n_cw;
     if (rem_bytes == 0) return 1;
-    const int net_pb = std::max(1, rung_cw_payload_bytes(rung) - rung_multi_hdr_bytes(rung, continuing));
+    const int net_pb = std::max(1, rung_cw_payload_bytes(rung) - rung_multi_hdr_bytes(rung));
     const int need = static_cast<int>((rem_bytes + static_cast<std::size_t>(net_pb) - 1) / static_cast<std::size_t>(net_pb));
     return std::clamp(need, 1, r.max_cw);
 }
 
-double burst_air_s(int rung, std::size_t rem_bytes, bool multi_burst, bool continuing = false) {
+double burst_air_s(int rung, std::size_t rem_bytes) {
     const auto& r = LADDER[static_cast<std::size_t>(rung)];
-    if (!multi_burst) return r.air_s;
-    const int n_cw = choose_n_cw(rung, rem_bytes, true, continuing);
+    const int n_cw = choose_n_cw(rung, rem_bytes);
     if (r.is_scfde) return scfde::burst_seconds(*scfde::spec(r.name), n_cw);
     return cpm::burst_seconds(*cpm::spec(r.name), 1 + n_cw, false);
 }
@@ -432,18 +426,14 @@ struct EncodedBurst {
 
 EncodedBurst encode_data_burst(int rung, std::span<const std::uint8_t> data, std::uint64_t data_base_off,
                                std::uint64_t tx_written, std::uint32_t crc_mask, int cap,
-                               bool multi_burst, bool continuing, std::uint64_t tx_off_base, std::uint64_t peer_ack,
+                               std::uint64_t tx_off_base, std::uint64_t peer_ack,
                                std::uint16_t my_rx_mask, std::uint16_t peer_rx_mask, int peer_ack_rung,
                                std::map<std::pair<int, std::uint64_t>, std::vector<std::uint8_t>>& cw_cache) {
     const auto& r = LADDER[static_cast<std::size_t>(rung)];
-    std::vector<std::uint64_t> offs;
-    int n_cw = r.n_cw;
-    if (multi_burst) {
-        offs = select_tx_offsets(rung, tx_written, tx_off_base, peer_rx_mask, peer_ack_rung, continuing);
-        n_cw = static_cast<int>(offs.size());
-    }
+    const std::vector<std::uint64_t> offs = select_tx_offsets(rung, tx_written, tx_off_base, peer_rx_mask, peer_ack_rung);
+    const int n_cw = static_cast<int>(offs.size());
     bool any_fresh = false;
-    if (multi_burst && r.is_scfde) {
+    if (r.is_scfde) {
         for (std::uint64_t off : offs) {
             if (cw_cache.find({rung, off}) == cw_cache.end()) { any_fresh = true; break; }
         }
@@ -451,14 +441,6 @@ EncodedBurst encode_data_burst(int rung, std::span<const std::uint8_t> data, std
 
     auto fill_cw = [&](std::vector<std::uint8_t>& ch, int pb, int i) {
         ch.assign(static_cast<std::size_t>(pb), 0);
-        if (!multi_burst) {
-            const std::size_t off = static_cast<std::size_t>(i * pb);
-            if (off < data.size()) {
-                const std::size_t n = std::min(static_cast<std::size_t>(pb), data.size() - off);
-                std::memcpy(ch.data(), data.data() + off, n);
-            }
-            return;
-        }
         const std::uint64_t off = offs[static_cast<std::size_t>(i)];
         const bool force_fresh_ack = (!any_fresh && i == n_cw - 1);
         if (r.is_scfde && !force_fresh_ack && off < tx_written) {
@@ -468,7 +450,7 @@ EncodedBurst encode_data_burst(int rung, std::span<const std::uint8_t> data, std
                 return;
             }
         }
-        const int hdr_b = rung_multi_hdr_bytes(rung, continuing);
+        const int hdr_b = rung_multi_hdr_bytes(rung);
         const int net_pb = pb - hdr_b;
         ch[0] = static_cast<std::uint8_t>(off & 0xFFU);
         ch[1] = static_cast<std::uint8_t>((off >> 8) & 0xFFU);
@@ -486,10 +468,8 @@ EncodedBurst encode_data_burst(int rung, std::span<const std::uint8_t> data, std
                 std::memcpy(ch.data() + hdr_b, data.data() + rel, n);
             }
         }
-        if (continuing) {
-            ch[static_cast<std::size_t>(hdr_b - 2)] = static_cast<std::uint8_t>(n & 0xFFU);
-            ch[static_cast<std::size_t>(hdr_b - 1)] = static_cast<std::uint8_t>((n >> 8) & 0xFFU);
-        }
+        ch[static_cast<std::size_t>(hdr_b - 2)] = static_cast<std::uint8_t>(n & 0xFFU);
+        ch[static_cast<std::size_t>(hdr_b - 1)] = static_cast<std::uint8_t>((n >> 8) & 0xFFU);
         if (r.is_scfde && off < tx_written) {
             cw_cache[{rung, off}] = ch;
         }
@@ -510,7 +490,7 @@ EncodedBurst encode_data_burst(int rung, std::span<const std::uint8_t> data, std
 
     std::vector<std::uint8_t> ctl_pl(static_cast<std::size_t>(c_ctl.payload_bytes), 0);
     ctl_pl[0] = static_cast<std::uint8_t>(rung & 0xFF);
-    if (multi_burst && ctl_pl.size() >= 5) {
+    if (ctl_pl.size() >= 5) {
         ctl_pl[1] = static_cast<std::uint8_t>(peer_ack & 0xFFU);
         ctl_pl[2] = static_cast<std::uint8_t>((peer_ack >> 8) & 0xFFU);
         ctl_pl[3] = static_cast<std::uint8_t>(my_rx_mask & 0xFFU);
@@ -633,11 +613,9 @@ enum class Phase {
     LISTEN,
     TX_PENDING,
     WAIT_CONN_ACK,
-    WAIT_DATA,
     WAIT_PEER_DATA,
     WAIT_DATA_ACK,
     CONNECTED_IDLE,
-    WAIT_DISC,
     WAIT_DISC_ACK,
     CLOSED,
 };
@@ -683,31 +661,8 @@ struct CpmState {
 
 class SoloStation {
 public:
-    // Simulator mode constructor (bit-identical to 998b7415).
-    SoloStation(int idx, std::string call, std::vector<std::uint8_t> payload, int cap, std::uint64_t seed, bool pep)
-        : idx_(idx),
-          continuing_(false),
-          call_(std::move(call)),
-          payload_(std::move(payload)),
-          multi_burst_(payload_.size() > 64),
-          cap_(cap),
-          agreed_cap_(cap),
-          pep_(pep),
-          rng_(seed) {
-        phase_ = (idx == 0) ? Phase::IDLE : Phase::LISTEN;
-        is_caller_ = (idx == 0);
-        tx_written_ = payload_.size();
-        nonce_ = draw_nonce();
-        rx_f_.reserve(static_cast<std::size_t>(30 * config::FS) + RX_HOLD_LIMIT + 4000 + BLOCK_8K);
-        reset_cpm_tracks();
-    }
-
-    // Continuing-session host mode constructor.
     SoloStation(std::string call, int cap, std::uint64_t seed, bool pep)
-        : idx_(0),
-          continuing_(true),
-          call_(upper_call(call)),
-          multi_burst_(true),
+        : call_(upper_call(call)),
           cap_(cap),
           agreed_cap_(cap),
           pep_(pep),
@@ -718,52 +673,14 @@ public:
         reset_cpm_tracks();
     }
 
-    // --- Simulator accessors ---
-    bool connected() const { return connected_; }
-    const std::vector<std::uint8_t>& got() const { return got_; }
-    bool sent_acked() const { return sent_acked_; }
-    bool closed() const { return closed_; }
-
-    void start_connect(std::string callee, int cap) {
-        cap = std::min(cap, max_cap_);
-        cap_ = cap;
-        agreed_cap_ = cap;
-        callee_ = std::move(callee);
-        send_connect();
-    }
-
-    void start_disconnect() {
-        if (continuing_) {
-            disconnect();
-            return;
-        }
-        if (closed_ || phase_ == Phase::WAIT_DISC_ACK || phase_ == Phase::CLOSED || phase_ == Phase::TX_PENDING) return;
-        send_disc();
-    }
-
-    // --- Station / Transmitter helpers ---
     bool ptt() const {
         return tx_pos_ < tx_buf_.size() || tx_raw_pos_ < tx_raw_size();
     }
-    void set_stream_tx(bool on) { stream_tx_ = on; }
-    std::vector<SoloEngineF::TxChunk> take_tx_chunks() { return std::exchange(tx_chunks_, {}); }
-    bool take_tx_abort() { return std::exchange(tx_abort_pending_, false); }
-    void set_ptt_delay(double s) { ptt_delay_s_ = std::max(0.0, s); }
     void set_tx_latency(double s) { tx_latency_s_.store(std::max(0.0, s), std::memory_order_relaxed); }
-    void set_on_burst(std::function<void(const arq::BurstHeard&)> cb) { on_burst_ = std::move(cb); }
-    void set_on_decoded(std::function<void(int, int)> cb) { on_decoded_ = std::move(cb); }
 
     // --- SessionBackend methods ---
     double now() const { return now_; }
     arq::SessionState state() const {
-        if (!continuing_) {
-            if (phase_ == Phase::IDLE) return arq::SessionState::IDLE;
-            if (phase_ == Phase::LISTEN) return arq::SessionState::LISTEN;
-            if (phase_ == Phase::WAIT_CONN_ACK) return arq::SessionState::CONNECTING;
-            if (phase_ == Phase::WAIT_DISC_ACK) return arq::SessionState::DISCONNECTING;
-            if (phase_ == Phase::CLOSED) return arq::SessionState::CLOSED;
-            return arq::SessionState::CONNECTED;
-        }
         const Phase p = (phase_ == Phase::TX_PENDING) ? pending_tx_next_ : phase_;
         switch (p) {
             case Phase::IDLE: return arq::SessionState::IDLE;
@@ -771,11 +688,9 @@ public:
             case Phase::WAIT_CONN_ACK: return arq::SessionState::CONNECTING;
             case Phase::WAIT_DISC_ACK: return arq::SessionState::DISCONNECTING;
             case Phase::CLOSED: return arq::SessionState::CLOSED;
-            case Phase::WAIT_DATA:
             case Phase::WAIT_PEER_DATA:
             case Phase::WAIT_DATA_ACK:
             case Phase::CONNECTED_IDLE:
-            case Phase::WAIT_DISC:
             case Phase::TX_PENDING:
                 return connected_ ? arq::SessionState::CONNECTED : arq::SessionState::CONNECTING;
         }
@@ -842,7 +757,6 @@ public:
         if (p.empty()) throw std::invalid_argument("empty peer callsign");
         reset_session_state();
         is_caller_ = true;
-        idx_ = 0;
         peer_ = p;
         callee_ = p;
         cap = std::min(cap, max_cap_);  // the station's widest (set_max_cap), whatever the host asked for
@@ -864,11 +778,6 @@ public:
     }
 
     void abort() {
-        const bool was_tx = (tx_pos_ < tx_buf_.size()) || (tx_raw_pos_ < tx_raw_size()) ||
-                            has_pending_tx_ || !tx_chunks_.empty();
-        if (was_tx) tx_abort_pending_ = true;
-        tx_chunks_.clear();
-        last_stream_chunk_t_ = -1.0;
         tx_buf_.clear();
         tx_pos_ = 0;
         tx_src_.reset();
@@ -899,22 +808,21 @@ public:
         tx_written_ += data.size();
         if (was_empty) {
             tx_queued_at_ = now_;
-            if (continuing_ && !is_caller_ && phase_ == Phase::CONNECTED_IDLE) {
+            if (!is_caller_ && phase_ == Phase::CONNECTED_IDLE) {
                 arm_callee_wake();
             }
         }
     }
 
     std::optional<solo_host::CleanTxResult> clean_tx(std::optional<std::int64_t> upto) {
-        if (!continuing_) return std::nullopt;
         std::uint64_t committed = tx_ack_bytes_;
         for (std::uint64_t end_off : tx_sent_ends_) {
             if (end_off > committed) committed = end_off;
         }
         for (const auto& [key, cw] : tx_cw_cache_) {
-            const int hdr_b = rung_multi_hdr_bytes(key.first, continuing_);
+            const int hdr_b = rung_multi_hdr_bytes(key.first);
             std::uint64_t n_in_cw = static_cast<std::uint64_t>(std::max(1, rung_cw_payload_bytes(key.first) - hdr_b));
-            if (continuing_ && cw.size() >= static_cast<std::size_t>(hdr_b)) {
+            if (cw.size() >= static_cast<std::size_t>(hdr_b)) {
                 n_in_cw = static_cast<std::uint64_t>(cw[static_cast<std::size_t>(hdr_b - 2)]) |
                           (static_cast<std::uint64_t>(cw[static_cast<std::size_t>(hdr_b - 1)]) << 8);
             }
@@ -1079,19 +987,13 @@ public:
             tx_raw_pos_ = 0;
             tx_buf_.clear();
             tx_pos_ = 0;
-            last_stream_chunk_t_ = -1.0;
             next_phase_after_tx_ = pending_tx_next_;
         }
 
-        // 2. Streaming CPM/SC-FDE TX conditioning (0.5 s chunks; look-ahead when stream_tx_ is enabled)
+        // 2. Streaming CPM/SC-FDE TX conditioning (0.5 s chunks)
         constexpr std::size_t TX_CHUNK = 4000;
-        const std::size_t tx_rem = (tx_buf_.size() > tx_pos_) ? (tx_buf_.size() - tx_pos_) : 0U;
         const bool want_chunk = (tx_stream_grid_ != nullptr || tx_stream_scfde_ != nullptr) &&
-                                (tx_raw_pos_ < tx_raw_size()) &&
-                                (stream_tx_
-                                     ? (tx_raw_pos_ == 0 ||
-                                        (tx_rem <= TX_CHUNK && (now_ - last_stream_chunk_t_) >= 0.11))
-                                     : (tx_pos_ >= tx_buf_.size()));
+                                (tx_raw_pos_ < tx_raw_size()) && (tx_pos_ >= tx_buf_.size());
         if (want_chunk) {
             constexpr std::size_t OV = 512;
             const std::size_t c_start = tx_raw_pos_;
@@ -1110,36 +1012,12 @@ public:
             const std::size_t trim_l = c_start - s_lo;
             const std::size_t kept = c_end - c_start;
             const bool is_final = (c_end >= tx_raw_size());
-            if (stream_tx_) {
-                const std::size_t lead = (c_start == 0)
-                    ? (static_cast<std::size_t>(std::llround(ptt_delay_s_ * FS)) + static_cast<std::size_t>(PAD_EDGE))
-                    : 0U;
-                const std::size_t trail = is_final ? static_cast<std::size_t>(PAD_EDGE) : 0U;
-                std::vector<double> chunk(lead + kept + trail, 0.0);
-                std::copy(bp.begin() + static_cast<std::ptrdiff_t>(trim_l),
-                          bp.begin() + static_cast<std::ptrdiff_t>(trim_l + kept),
-                          chunk.begin() + static_cast<std::ptrdiff_t>(lead));
-                if (tx_pos_ >= tx_buf_.size()) {
-                    tx_buf_.clear();
-                    tx_pos_ = 0;
-                } else if (tx_pos_ >= TX_CHUNK) {
-                    tx_buf_.erase(tx_buf_.begin(), tx_buf_.begin() + static_cast<std::ptrdiff_t>(tx_pos_));
-                    tx_pos_ = 0;
-                }
-                tx_buf_.insert(tx_buf_.end(), chunk.begin(), chunk.end());
-                const bool is_open = (c_start == 0) && !is_final;
-                const bool is_end = (c_start > 0) && is_final;
-                tx_chunks_.push_back(SoloEngineF::TxChunk{
-                    std::make_shared<const std::vector<double>>(std::move(chunk)), is_open, is_end});
-                last_stream_chunk_t_ = now_;
-            } else {
-                tx_buf_.clear();
-                if (c_start == 0) tx_buf_.insert(tx_buf_.end(), PAD_EDGE, 0.0);
-                tx_buf_.insert(tx_buf_.end(), bp.begin() + static_cast<std::ptrdiff_t>(trim_l),
-                               bp.begin() + static_cast<std::ptrdiff_t>(trim_l + kept));
-                if (is_final) tx_buf_.insert(tx_buf_.end(), PAD_EDGE, 0.0);
-                tx_pos_ = 0;
-            }
+            tx_buf_.clear();
+            if (c_start == 0) tx_buf_.insert(tx_buf_.end(), PAD_EDGE, 0.0);
+            tx_buf_.insert(tx_buf_.end(), bp.begin() + static_cast<std::ptrdiff_t>(trim_l),
+                           bp.begin() + static_cast<std::ptrdiff_t>(trim_l + kept));
+            if (is_final) tx_buf_.insert(tx_buf_.end(), PAD_EDGE, 0.0);
+            tx_pos_ = 0;
             tx_raw_pos_ = c_end;
         }
 
@@ -1170,30 +1048,20 @@ public:
                 last_scan_t_ = now_;
                 const double tlat = tx_latency();
                 if (phase_ == Phase::WAIT_CONN_ACK || phase_ == Phase::WAIT_DISC_ACK) {
-                    // On a real host (stream_tx_ / tlat > 0), the peer's station adds a symmetric
-                    // TX lead + PTT release + radio turnaround (~0.5-0.7 s) on top of our own tx_latency() (Q26).
-                    const double peer_lat = (stream_tx_ || tlat > 0.0) ? std::max(0.5, tlat) : 0.0;
+                    const double peer_lat = (tlat > 0.0) ? std::max(0.5, tlat) : 0.0;
                     ack_check_at_ = now_ + TURN_S + tlat + tier1::burst_seconds() + 0.15;
                     wait_until_ = now_ + TURN_S + tlat + peer_lat + tier1::burst_seconds() + 1.0;
                 } else if (phase_ == Phase::WAIT_DATA_ACK) {
-                    const double j_lo = (continuing_ && !is_caller_) ? 4.5 : 0.5;
-                    const double j_hi = (continuing_ && !is_caller_) ? 9.0 : (continuing_ ? 2.5 : 2.0);
+                    const double j_lo = !is_caller_ ? 4.5 : 0.5;
+                    const double j_hi = !is_caller_ ? 9.0 : 2.5;
                     ack_check_at_ = now_ + TURN_S + tlat + tier1::burst_seconds() + 0.15;
-                    const std::size_t peer_rem = continuing_
-                        ? 1U
-                        : ((got_.size() < payload_.size()) ? (payload_.size() - got_.size()) : 1U);
-                    const double peer_retx_s = 3.5 + burst_air_s(next_rung(rung_), peer_rem, multi_burst_, continuing_) + 2.5;
+                    const double peer_retx_s = 3.5 + burst_air_s(next_rung(rung_), 1U) + 2.5;
                     wait_until_ = now_ + TURN_S + tlat + peer_retx_s + draw_real(j_lo, j_hi);
                 } else if (phase_ == Phase::WAIT_PEER_DATA) {
                     ack_check_at_ = now_ + TURN_S + tlat + tier1::burst_seconds() + 0.15;
-                    const std::size_t peer_rem = continuing_
-                        ? 1024U
-                        : ((got_.size() < payload_.size()) ? (payload_.size() - got_.size()) : 1U);
-                    wait_until_ = now_ + TURN_S + tlat + burst_air_s(rung_, peer_rem, multi_burst_, continuing_) + 2.0 + draw_real(0.0, 1.0);
+                    wait_until_ = now_ + TURN_S + tlat + burst_air_s(rung_, 1024U) + 2.0 + draw_real(0.0, 1.0);
                 } else if (phase_ == Phase::CONNECTED_IDLE) {
                     on_enter_connected_idle();
-                } else if (phase_ == Phase::WAIT_DISC) {
-                    last_idle_t1_scan_t_ = now_;
                 } else if (phase_ == Phase::CLOSED) {
                     finish_close();
                 }
@@ -1207,12 +1075,7 @@ public:
             double p_blk = 0.0;
             for (double s : rx_8k) p_blk += s * s;
             p_blk /= static_cast<double>(std::max<std::size_t>(1, rx_8k.size()));
-            // On solo-host (stream_tx_), Station zeroes RX while Transmitter plays the TX tail + PTT-off
-            // delay; ignore pure-zero muted blocks during startup/TX-tail so they never poison rx_floor_pwr_
-            // to 0 and trap rx_energy_busy() for ~25 s when the radio's noise floor returns (Q24 #1).
-            const bool tx_tail_muted = stream_tx_ && (p_blk <= 1e-15) &&
-                                       (now_ < 2.0 || (now_ - last_air_end_) < std::max(1.5, tx_latency() + 1.0));
-            if (!tx_tail_muted) {
+            {
                 rx_fast_pwr_ = (rx_pwr_inited_) ? (0.75 * rx_fast_pwr_ + 0.25 * p_blk) : p_blk;
                 if (!rx_pwr_inited_) {
                     rx_floor_pwr_ = p_blk;
@@ -1260,19 +1123,15 @@ public:
         }
 
         // 3c. Feed stateful L2-resident SC-FDE detector every 10 ms block
-        const bool in_data_rx = (phase_ == Phase::WAIT_DATA || phase_ == Phase::WAIT_PEER_DATA ||
-                                 phase_ == Phase::WAIT_DATA_ACK || phase_ == Phase::CONNECTED_IDLE ||
-                                 phase_ == Phase::WAIT_DISC);
-        const bool bcast_rx = continuing_ && !bcast_groups_.empty() &&
-                              (phase_ == Phase::IDLE || phase_ == Phase::LISTEN);
+        const bool in_data_rx = (phase_ == Phase::WAIT_PEER_DATA ||
+                                 phase_ == Phase::WAIT_DATA_ACK || phase_ == Phase::CONNECTED_IDLE);
+        const bool bcast_rx = !bcast_groups_.empty() && (phase_ == Phase::IDLE || phase_ == Phase::LISTEN);
         const bool want_conn_ack_scfde = (phase_ == Phase::WAIT_CONN_ACK && cap_ >= 2);
-        // In WAIT_DISC the peer only retransmits its last rung or steps down, never steps up to SC-FDE (Q16).
-        const bool scfde_up = (phase_ != Phase::WAIT_DISC) && multi_burst_ &&
-                              !is_scfde_rung(rung_) && is_scfde_rung(prev_rung(rung_)) &&
+        const bool scfde_up = !is_scfde_rung(rung_) && is_scfde_rung(prev_rung(rung_)) &&
                               cpm_step_up_possible(LADDER[static_cast<std::size_t>(rung_)].name,
                                                    LADDER[static_cast<std::size_t>(prev_rung(rung_))].name,
                                                    std::max(0.0, last_cpm_spread_ - 2.5));
-        const bool bcast_in_session = continuing_ && !bcast_groups_.empty() && in_data_rx && (phase_ != Phase::WAIT_DISC);
+        const bool bcast_in_session = !bcast_groups_.empty() && in_data_rx;
         const bool scfde_listen = (in_data_rx && ((is_scfde_rung(rung_) && (agreed_cap_ == 0 || is_sc2000_rung(rung_))) || scfde_up)) || bcast_rx || bcast_in_session;
         if (want_conn_ack_scfde || scfde_listen) {
             const char* want_band = (!want_conn_ack_scfde && (bcast_rx ? (cap_ == 0) : (agreed_cap_ == 0))) ? "sc500" : "sc2000";
@@ -1342,7 +1201,7 @@ public:
 
         // 4. State machine
         if (phase_ == Phase::IDLE) {
-            const bool conn_tick = continuing_ && (now_ - last_scan_t_ >= 0.25);
+            const bool conn_tick = (now_ - last_scan_t_ >= 0.25);
             if (conn_tick) {
                 last_scan_t_ = now_;
                 const char* gname = ((scan_tick_++ & 1) == 0) ? "c8r50" : "c16r25";
@@ -1363,7 +1222,7 @@ public:
             if (conn_tick) {
                 last_scan_t_ = now_;
                 const char* gname = ((scan_tick_++ & 1) == 0) ? "c8r50" : "c16r25";
-                if (try_rx_connect(std::nullopt, gname)) return out;
+                if (try_rx_connect(gname)) return out;
             }
             if (bcast_rx) {
                 if (scfde_due()) try_rx_bcast_scfde();
@@ -1383,51 +1242,33 @@ public:
             if (now_ >= ack_check_at_) {
                 constexpr std::array<double, 3> cfos = {0.0, 25.0, -25.0};
                 const double f_try = cfos[static_cast<std::size_t>(conn_ack_cfo_idx_)];
-                if (continuing_) {
-                    const std::int64_t hi_max = static_cast<std::int64_t>(rx_f_.size()) -
-                                                static_cast<std::int64_t>(tier1::L) * cpm::grid("c16r25")->T - 1;
-                    if (hi_max > 0) {
-                        const std::int64_t hi = std::min<std::int64_t>(hi_max, reply_window_hi());
-                        const std::array<std::uint32_t, 2> keys = {
-                            wire::tier1_key(session_key_, 1, 0),
-                            wire::tier1_key(session_key_, 1, 1),
-                        };
-                        const std::array<double, 1> f1 = {f_try};
-                        const auto mk = t1_paced(T1Site::conn_ack, 0, hi, f1, keys, false);
-                        if (t1_pending_) return out;
-                        if (mk.has_value()) {
-                            const auto d = wire::unpack_tier1_reply(mk->rx.msg);
-                            if (mk->key_index == 0 && d.rtype == "CONNECT_ACK") {
-                                connected_ = true;
-                                agreed_cap_ = d.cap_agreed;
-                                peer_cfo_ = mk->rx.cfo;
-                                rung_ = rung_from_mode6(d.mode6);
-                                emit_burst_log("tier1", 1, false, std::nullopt, 1, 0);
-                                clear_rx();
-                                on_caller_connected();
-                                return out;
-                            }
-                            if (mk->key_index == 1 && d.rtype == "CONNECT_NAK" &&
-                                d.nonce_low == static_cast<int>(nonce_ & 0xFU)) {
-                                clear_rx();
-                                close_with_reason(nak_reason_str(d.reason));
-                                return out;
-                            }
-                        }
-                    }
-                } else {
-                    const std::array<double, 1> c1 = {f_try};
-                    const auto res = try_rx_tier1(1, 0, c1);
+                const std::int64_t hi_max = static_cast<std::int64_t>(rx_f_.size()) -
+                                            static_cast<std::int64_t>(tier1::L) * cpm::grid("c16r25")->T - 1;
+                if (hi_max > 0) {
+                    const std::int64_t hi = std::min<std::int64_t>(hi_max, reply_window_hi());
+                    const std::array<std::uint32_t, 2> keys = {
+                        wire::tier1_key(session_key_, 1, 0),
+                        wire::tier1_key(session_key_, 1, 1),
+                    };
+                    const std::array<double, 1> f1 = {f_try};
+                    const auto mk = t1_paced(T1Site::conn_ack, 0, hi, f1, keys, false);
                     if (t1_pending_) return out;
-                    if (res.has_value()) {
-                        const auto d = wire::unpack_tier1_reply(res->msg);
-                        if (d.rtype == "CONNECT_ACK") {
+                    if (mk.has_value()) {
+                        const auto d = wire::unpack_tier1_reply(mk->rx.msg);
+                        if (mk->key_index == 0 && d.rtype == "CONNECT_ACK") {
                             connected_ = true;
                             agreed_cap_ = d.cap_agreed;
-                            peer_cfo_ = res->cfo;
+                            peer_cfo_ = mk->rx.cfo;
                             rung_ = rung_from_mode6(d.mode6);
+                            last_rx_activity_t_ = now_;
                             clear_rx();
-                            send_data(Phase::WAIT_PEER_DATA);
+                            on_caller_connected();
+                            return out;
+                        }
+                        if (mk->key_index == 1 && d.rtype == "CONNECT_NAK" &&
+                            d.nonce_low == static_cast<int>(nonce_ & 0xFU)) {
+                            clear_rx();
+                            close_with_reason(nak_reason_str(d.reason));
                             return out;
                         }
                     }
@@ -1437,17 +1278,13 @@ public:
                     conn_ack_cfo_idx_ = 0;
                     if (now_ >= wait_until_) {
                         clear_rx();
-                        if (continuing_ && conn_attempt_ >= max_connect_tries_) {
+                        if (conn_attempt_ >= max_connect_tries_) {
                             close_with_reason("NO_ANSWER");
                         } else {
                             send_connect();
                         }
                     } else {
-                        // Simulator mode (zero station latency) starts the final 3-CFO sweep 0.28 s before
-                        // wait_until_ to preserve 3a8d69f's awgn-21 retry cadence; real/continuing stations
-                        // run the final 3-CFO sweep at/after wait_until_ so a delayed ACK is never truncated (Q26).
-                        const bool sim_fast_cadence = !continuing_ && !stream_tx_ && tx_latency() == 0.0;
-                        ack_check_at_ = sim_fast_cadence ? std::max(now_ + 0.15, wait_until_ - 0.28) : wait_until_;
+                        ack_check_at_ = wait_until_;
                     }
                 } else {
                     // Space the 3 CFO tier-1 checks so they don't stack in 3 consecutive 10 ms ticks (Q20).
@@ -1522,23 +1359,8 @@ public:
                 }
                 if (busy_wait_since_ < 0.0) busy_wait_since_ = now_;
             }
-        } else if (phase_ == Phase::WAIT_DATA) {
-            const bool tick = now_ - last_scan_t_ >= 0.50;
-            if (tick) {
-                last_scan_t_ = now_;
-                ++scan_tick_;
-                resync_due_ = idx_ == 1 && got_.empty() && (scan_tick_ % 2 == 0);
-            }
-            if (tick ? try_rx_data() : (scfde_due() && try_rx_scfde())) {
-                on_rx_data_complete(false);
-            } else if (!tick && resync_due_ && now_ - last_scan_t_ >= RESYNC_OFFSET_S) {
-                resync_due_ = false;
-                if (rx_f_.size() >= static_cast<std::size_t>(2.8 * FS) && try_rx_connect(peer_cfo_)) {
-                    return out;
-                }
-            }
         } else if (phase_ == Phase::WAIT_PEER_DATA) {
-            if (continuing_ && check_session_watchdogs()) return out;
+            if (check_session_watchdogs()) return out;
             const bool tick = now_ - last_scan_t_ >= 0.50;
             if (tick) {
                 last_scan_t_ = now_;
@@ -1548,25 +1370,23 @@ public:
                 on_rx_data_complete(true);
                 return out;
             }
-            const bool disc_due = continuing_ && !tick && !channel_busy() && now_ - last_idle_t1_scan_t_ >= 0.75 && (now_ - last_scan_t_ >= 0.20);
+            const bool disc_due = !tick && !channel_busy() && now_ - last_idle_t1_scan_t_ >= 0.75 && (now_ - last_scan_t_ >= 0.20);
             if (disc_due || t1_running(T1Site::disc_only)) {  // a running search is asked each tick: no late reply
                 if (disc_due) last_idle_t1_scan_t_ = now_;
                 if (try_rx_disc_only(false, disc_due)) return out;
             }
             // a running ACK search is asked each tick (not only on the 0.5 s scan tick): no late answer
-            if (multi_burst_ && (continuing_ || got_.size() >= payload_.size()) && (tick || t1_running(T1Site::rx_t1_linked)) &&
-                now_ >= ack_check_at_) {
+            if ((tick || t1_running(T1Site::rx_t1_linked)) && now_ >= ack_check_at_) {
                 if (try_handle_data_ack()) return out;
             }
             if (tick && now_ >= wait_until_ && !rx_preamble_active() && !t1_pending_) {
-                if (continuing_ && on_data_timeout()) return out;
+                if (on_data_timeout()) return out;
                 step_down_rung();
                 clear_rx();
-                if (continuing_) send_continuing_data();
-                else send_data(Phase::WAIT_PEER_DATA);
+                send_continuing_data();
             }
         } else if (phase_ == Phase::WAIT_DATA_ACK) {
-            if (continuing_ && check_session_watchdogs()) return out;
+            if (check_session_watchdogs()) return out;
             const bool tick = now_ - last_scan_t_ >= 0.50;
             if (tick) {
                 last_scan_t_ = now_;
@@ -1576,7 +1396,7 @@ public:
                 on_rx_data_complete(false);
                 return out;
             }
-            const bool disc_due = continuing_ && !tick && !channel_busy() && now_ - last_idle_t1_scan_t_ >= 0.75 && (now_ - last_scan_t_ >= 0.20);
+            const bool disc_due = !tick && !channel_busy() && now_ - last_idle_t1_scan_t_ >= 0.75 && (now_ - last_scan_t_ >= 0.20);
             if (disc_due || t1_running(T1Site::disc_only)) {  // a running search is asked each tick: no late reply
                 if (disc_due) last_idle_t1_scan_t_ = now_;
                 if (try_rx_disc_only(false, disc_due)) return out;
@@ -1585,69 +1405,27 @@ public:
                 if (try_handle_data_ack()) return out;
             }
             if (tick && now_ >= wait_until_ && !rx_preamble_active() && !t1_pending_) {
-                if (continuing_ && on_data_timeout()) return out;
+                if (on_data_timeout()) return out;
                 step_down_rung();
                 clear_rx();
-                if (continuing_) send_continuing_data();
-                else send_data(Phase::WAIT_DATA_ACK);
-            }
-        } else if (phase_ == Phase::WAIT_DISC) {
-            // Stay receptive to peer data retransmissions in case our final ACK was lost (Q12).
-            const bool tick = (now_ - last_scan_t_ >= 0.50);
-            if (tick) {
-                last_scan_t_ = now_;
-                ++scan_tick_;
-            }
-            if (tick ? try_rx_data() : (scfde_due() && try_rx_scfde())) {
-                on_rx_data_complete(false);
-                return out;
-            }
-            const bool disc_due = idx_ == 1 && !tick && now_ - last_idle_t1_scan_t_ >= 0.75 && (now_ - last_scan_t_ >= 0.20);
-            if (disc_due || t1_running(T1Site::idle_disc)) {  // a running search is asked each tick: no late reply
-                if (disc_due) last_idle_t1_scan_t_ = now_;
-                const std::int64_t hi = static_cast<std::int64_t>(rx_f_.size()) - static_cast<std::int64_t>(tier1::L) * cpm::grid("c16r25")->T - 1;
-                if (hi > 0) {
-                    const std::int64_t lo = std::max<std::int64_t>(0, hi - 8000);
-                    const std::array<std::uint32_t, 4> keys = {
-                        wire::tier1_key(session_key_, 0, 51),
-                        wire::tier1_key(session_key_, 0, 52),
-                        wire::tier1_key(session_key_, 0, 53),
-                        wire::tier1_key(session_key_, 0, 54),
-                    };
-                    const std::array<double, 1> f1 = {peer_cfo_};
-                    const auto mk = t1_paced(T1Site::idle_disc, lo, hi, f1, keys, disc_due);
-                    if (mk.has_value()) {
-                        const int ep = static_cast<int>(mk->key_index) + 1;
-                        const auto d = wire::unpack_tier1_reply(mk->rx.msg);
-                        if (d.rtype == "DISC") {
-                            const auto t1_key = wire::tier1_key(session_key_, 1, 60 + ep);
-                            clear_rx();
-                            schedule_tx_tier1(wire::pack_disc_ack(ep, d.reason), t1_key, agreed_cap_, TURN_S, Phase::CLOSED);
-                        }
-                    }
-                }
+                send_continuing_data();
             }
         } else if (phase_ == Phase::WAIT_DISC_ACK) {
-            if (continuing_ && now_ - last_heard_ >= LINK_LOST_S) {
+            if (now_ - last_heard_ >= LINK_LOST_S) {
                 close_with_reason(std::string(disc_reason_str(disc_reason_)) + " unconfirmed");
                 return out;
             }
             if (now_ >= wait_until_) {
-                const int pdir = continuing_ ? peer_dir() : 1;
-                const auto res = try_rx_tier1_linked(pdir, 60 + disc_attempt_, 0);
+                const auto res = try_rx_tier1_linked(peer_dir(), 60 + disc_attempt_, 0);
                 if (t1_pending_) return out;
                 if (res.has_value()) {
                     const auto d = wire::unpack_tier1_reply(res->msg);
                     if (d.rtype == "DISC_ACK") {
-                        if (continuing_) close_with_reason(disc_reason_str(disc_reason_));
-                        else {
-                            phase_ = Phase::CLOSED;
-                            closed_ = true;
-                        }
+                        close_with_reason(disc_reason_str(disc_reason_));
                         return out;
                     }
                 }
-                if (continuing_ && try_rx_disc_only(/*simultaneous=*/true)) return out;
+                if (try_rx_disc_only(/*simultaneous=*/true)) return out;
                 if (t1_pending_) return out;
                 clear_rx();
                 send_disc();
@@ -1663,7 +1441,7 @@ private:
     double tx_latency() const { return tx_latency_s_.load(std::memory_order_relaxed); }
     std::int64_t reply_window_hi() const {
         const double tlat = tx_latency();
-        const double peer_lat = (stream_tx_ || tlat > 0.0) ? std::max(0.5, tlat) : 0.0;
+        const double peer_lat = (tlat > 0.0) ? std::max(0.5, tlat) : 0.0;
         return REPLY_WINDOW_HI + static_cast<std::int64_t>(std::llround((tlat + peer_lat) * FS));
     }
 
@@ -1680,31 +1458,16 @@ private:
         channel_busy_now_.store(b, std::memory_order_relaxed);
     }
 
-    void emit_burst_log(std::string_view submode, int n_cw, bool lost, std::optional<double> snr_db,
-                        int decoded, int failed) {
+    void emit_burst_log(std::string_view, int, bool, std::optional<double>, int, int) {
         last_rx_activity_t_ = now_;
-        if (on_burst_) {
-            arq::BurstHeard bh;
-            bh.t = now_;
-            bh.submode = std::string(submode);
-            bh.n_cw = n_cw;
-            bh.lost = lost;
-            bh.snr_db = lost ? std::nullopt : snr_db;
-            on_burst_(bh);
-        }
-        if (on_decoded_ && !lost) {
-            on_decoded_(decoded, failed);
-        }
     }
 
     void reset_session_state() {
         connected_ = false;
-        sent_acked_ = false;
         closed_ = false;
         peer_.clear();
         callee_.clear();
         payload_.clear();
-        got_.clear();
         rx_out_.clear();
         rx_ooo_.clear();
         tx_base_off_ = 0;
@@ -1756,7 +1519,7 @@ private:
     void finish_close() {
         connected_ = false;
         closed_ = true;
-        if (continuing_ && !pending_close_reason_.empty()) {
+        if (!pending_close_reason_.empty()) {
             events_.push_back("DISCONNECTED " + pending_close_reason_);
             pending_close_reason_.clear();
         }
@@ -1802,17 +1565,13 @@ private:
         last_heard_ = now_;
         last_data_t_ = now_;
         last_rx_activity_t_ = now_;
-        if (continuing_) {
-            events_.push_back("CONNECTED " + peer_);
-            if (tx_written_ > tx_ack_bytes_) {
-                send_continuing_data();
-            } else {
-                phase_ = Phase::CONNECTED_IDLE;
-                last_scan_t_ = now_;
-                on_enter_connected_idle();
-            }
+        events_.push_back("CONNECTED " + peer_);
+        if (tx_written_ > tx_ack_bytes_) {
+            send_continuing_data();
         } else {
-            send_data(Phase::WAIT_PEER_DATA);
+            phase_ = Phase::CONNECTED_IDLE;
+            last_scan_t_ = now_;
+            on_enter_connected_idle();
         }
     }
 
@@ -1868,8 +1627,8 @@ private:
     }
 
     void send_continuing_data(double turn_s = TURN_S) {
-        const auto offs = select_tx_offsets(rung_, tx_written_, tx_ack_bytes_, peer_rx_mask_, peer_ack_rung_, true);
-        const int net_pb = std::max(1, rung_cw_payload_bytes(rung_) - rung_multi_hdr_bytes(rung_, true));
+        const auto offs = select_tx_offsets(rung_, tx_written_, tx_ack_bytes_, peer_rx_mask_, peer_ack_rung_);
+        const int net_pb = std::max(1, rung_cw_payload_bytes(rung_) - rung_multi_hdr_bytes(rung_));
         const std::uint64_t last_off = offs.empty() ? tx_written_ : offs.back();
         const std::uint64_t end_off = std::min(tx_written_, last_off + static_cast<std::uint64_t>(net_pb));
         if (end_off > tx_ack_bytes_ &&
@@ -2023,9 +1782,6 @@ private:
             if (!cs.find || !cs.find->step(rx_f_)) continue;
             const auto res = cs.find->result();
             cs.find.reset();
-            if (std::getenv("ENGINEF_DEBUG") && (res || cs.find_late))
-                std::fprintf(stderr, "[enginef %s %.1f s] %s %s: %s\n", call_.c_str(), now_, gname.c_str(),
-                             cs.find_late ? "late lock" : "search", res ? (res->wait ? "waiting candidate" : "locked") : "dropped");
             if (cs.find_late) {
                 if (res) {
                     cs.lock = res;
@@ -2072,7 +1828,7 @@ private:
     // (step_t1_jobs). A call returns a finished search's result (if its keys match and it's under T1_KEEP_S old)
     // and starts the next search with the call's window; a search that finds nothing is dropped when it finishes.
     // So a reply is heard a few ticks later than native's whole search would hear it, and never twice.
-    enum class T1Site { conn_ack, idle_disc, disc_only, idle_t1, rx_t1, rx_t1_linked };
+    enum class T1Site { conn_ack, disc_only, idle_t1, rx_t1_linked };
     struct T1Job {
         std::vector<std::uint32_t> keys;
         std::vector<double> cfos;  // tried in turn, as native's loop over them
@@ -2227,7 +1983,6 @@ private:
                                  const connect::ReceiveResult& res) {
         reset_session_state();
         is_caller_ = false;
-        idx_ = 1;
         nonce_ = cf.nonce;
         session_key_ = cf.session_key();
         peer_cfo_ = res.cfo;
@@ -2238,7 +1993,7 @@ private:
             std::snprintf(buf, sizeof buf, "#%08X", static_cast<unsigned>(cf.caller_u32));
             peer_ = buf;
         }
-        rung_ = pick_initial_rung(grid_name, res.snr_est, res.spread_est, agreed_cap_, pep_, multi_burst_);
+        rung_ = pick_initial_rung(grid_name, res.snr_est, res.spread_est, agreed_cap_, pep_, true);
         init_spread_est_ = res.spread_est;
         if (res.spread_est >= 1.0) {
             scfde_fade_ewma_ = 2.5;
@@ -2317,7 +2072,6 @@ private:
         drop_rx_jobs();
         rx_origin_ = rx_total_samps_;
         data_ack_miss_.reset();
-        resync_due_ = false;
         conn_ack_cfo_idx_ = 0;
         // Keep scfde_det_ allocated and mark dirty for reset() on next use: destroying and
         // recreating its 2 MB PSRAM z_mf_ring on every turnaround caused bad_alloc panics + 380 ms stalls.
@@ -2385,7 +2139,7 @@ private:
             pending_tx_grid_ = cpm::grid(pending_conn_grid_);
         } else if (pending_build_kind_ == TxBuildKind::DATA) {
             auto enc = encode_data_burst(pending_data_rung_, payload_, tx_base_off_, tx_written_,
-                                         pending_data_crc_mask_, pending_tx_cap_, multi_burst_, continuing_,
+                                         pending_data_crc_mask_, pending_tx_cap_,
                                          pending_tx_off_, pending_peer_ack_, pending_my_rx_mask_,
                                          pending_peer_rx_mask_, pending_peer_ack_rung_, tx_cw_cache_);
             pending_tx_grid_ = enc.stream_grid;
@@ -2752,9 +2506,6 @@ private:
                 cs.scanned = std::max(cs.scanned, finished_end - static_cast<std::int64_t>(g.T));
                 if (!st_ptr && lk_rel.start < 0) continue;
                 auto r = st_ptr ? st_ptr->finish(rx_view(st_ptr->abs_base)) : receive_now(g, rx_f_, lk_rel);
-                if (std::getenv("ENGINEF_DEBUG"))
-                    std::fprintf(stderr, "[enginef %s %.1f s] finish: n_cw %d ctl %d stream %d\n", call_.c_str(), now_, r.n_cw,
-                                 r.n_ctl_slots, st_ptr ? 1 : 0);
                 const int n_data = r.n_cw - r.n_ctl_slots;
                 if (n_data <= 0) continue;
                 PendingCpmDecode dec_job;
@@ -2776,10 +2527,8 @@ private:
         while (nxt < static_cast<int>(LADDER.size())) {
             const auto& entry = LADDER[static_cast<std::size_t>(nxt)];
             const bool cap_ok = entry.min_cap <= agreed_cap_;
-            const bool bulk_ok = multi_burst_ || !entry.bulk_only;
             const bool wb_skip = (agreed_cap_ >= 2) && is_sc500_rung(nxt);
-            const bool nb_skip = (!multi_burst_) && (agreed_cap_ == 0) && (std::string_view(entry.name) == "sc500-qpsk-r1/3");
-            if (cap_ok && bulk_ok && !wb_skip && !nb_skip) return nxt;
+            if (cap_ok && !wb_skip) return nxt;
             ++nxt;
         }
         return r;
@@ -2790,10 +2539,8 @@ private:
         while (prv >= 0) {
             const auto& entry = LADDER[static_cast<std::size_t>(prv)];
             const bool cap_ok = entry.min_cap <= agreed_cap_;
-            const bool bulk_ok = multi_burst_ || !entry.bulk_only;
             const bool wb_skip = (agreed_cap_ >= 2) && is_sc500_rung(prv);
-            const bool nb_skip = (!multi_burst_) && (agreed_cap_ == 0) && (std::string_view(entry.name) == "sc500-qpsk-r1/3");
-            if (cap_ok && bulk_ok && !wb_skip && !nb_skip) return prv;
+            if (cap_ok && !wb_skip) return prv;
             --prv;
         }
         return r;
@@ -2806,7 +2553,7 @@ private:
             ++stepup_fails_[static_cast<std::size_t>(stepup_from_)];
             stepup_from_ = -1;
         }
-        if (multi_burst_ && scfde_ever_ok_ && is_scfde_rung(rung_) && !is_scfde_rung(nxt) && scfde_floor_retries_ < 2) {
+        if (scfde_ever_ok_ && is_scfde_rung(rung_) && !is_scfde_rung(nxt) && scfde_floor_retries_ < 2) {
             ++scfde_floor_retries_;
             return;
         }
@@ -2815,17 +2562,13 @@ private:
     }
 
     std::uint16_t compute_my_rx_mask(int rung) const {
-        if (!multi_burst_ || rx_ooo_.empty()) return 0;
-        if (!continuing_ && got_.size() >= payload_.size()) return 0;
-        const int net_pb = std::max(1, rung_cw_payload_bytes(rung) - rung_multi_hdr_bytes(rung, continuing_));
-        const std::uint64_t base = continuing_ ? rx_delivered_ : static_cast<std::uint64_t>(got_.size());
+        if (rx_ooo_.empty()) return 0;
+        const int net_pb = std::max(1, rung_cw_payload_bytes(rung) - rung_multi_hdr_bytes(rung));
+        const std::uint64_t base = rx_delivered_;
         std::uint16_t mask = 0;
         for (int k = 1; k <= 16; ++k) {
             const std::uint64_t lo = base + static_cast<std::uint64_t>(k) * static_cast<std::uint64_t>(net_pb);
-            if (!continuing_ && lo >= payload_.size()) break;
-            const std::uint64_t hi = continuing_
-                ? (lo + static_cast<std::uint64_t>(net_pb))
-                : std::min<std::uint64_t>(payload_.size(), lo + static_cast<std::uint64_t>(net_pb));
+            const std::uint64_t hi = lo + static_cast<std::uint64_t>(net_pb);
             std::uint64_t cur = lo;
             auto it = rx_ooo_.upper_bound(lo);
             if (it != rx_ooo_.begin()) --it;
@@ -2841,16 +2584,14 @@ private:
     void advance_tx_ack(std::uint64_t new_ack) {
         if (new_ack <= tx_ack_bytes_) return;
         tx_ack_bytes_ = new_ack;
-        if (continuing_) {
-            const std::uint64_t drop = tx_ack_bytes_ - tx_base_off_;
-            if (drop > 0) {
-                if (drop >= payload_.size()) payload_.clear();
-                else payload_.erase(payload_.begin(), payload_.begin() + static_cast<std::ptrdiff_t>(drop));
-                tx_base_off_ = tx_ack_bytes_;
-            }
-            last_data_t_ = now_;
-            no_progress_bursts_ = 0;
+        const std::uint64_t drop = tx_ack_bytes_ - tx_base_off_;
+        if (drop > 0) {
+            if (drop >= payload_.size()) payload_.clear();
+            else payload_.erase(payload_.begin(), payload_.begin() + static_cast<std::ptrdiff_t>(drop));
+            tx_base_off_ = tx_ack_bytes_;
         }
+        last_data_t_ = now_;
+        no_progress_bursts_ = 0;
         std::erase_if(tx_sent_ends_, [&](std::uint64_t off) { return off <= tx_ack_bytes_; });
         for (auto it = tx_cw_cache_.begin(); it != tx_cw_cache_.end(); ) {
             if (it->first.second < tx_ack_bytes_) it = tx_cw_cache_.erase(it);
@@ -2862,7 +2603,7 @@ private:
         const ReplyWindow window = reply_window();
         std::optional<tier1::ReceiveResult> res;
         if (!(data_ack_miss_ && *data_ack_miss_ == window)) {
-            res = try_rx_tier1_linked(continuing_ ? peer_dir() : 0, 20, 0);
+            res = try_rx_tier1_linked(peer_dir(), 20, 0);
             // a miss marks the window searched only if the search covered it (its hi, the window's)
             data_ack_miss_ = (res.has_value() || t1_pending_ || t1_done_hi_ != window.hi) ? std::nullopt
                                                                                            : std::optional<ReplyWindow>(window);
@@ -2870,149 +2611,81 @@ private:
         if (!res.has_value()) return false;
         const auto d = wire::unpack_tier1_reply(res->msg);
         if (d.rtype != "DATA_ACK") return false;
-        if (continuing_) {
-            // Pick the smallest transmitted boundary whose (off >> 4) & 0xF matches cum_low so 4-bit
-            // wrap aliasing can never skip past an earlier unacknowledged boundary (Q23).
-            std::uint64_t target = 0;
-            for (std::uint64_t cand : tx_sent_ends_) {
-                const std::uint64_t c = std::min(tx_written_, cand);
-                if (c > tx_ack_bytes_ && static_cast<int>((c >> 4) & 0xFU) == d.cum_low &&
-                    (target == 0 || c < target)) {
-                    target = c;
-                }
+        // Pick the smallest transmitted boundary whose (off >> 4) & 0xF matches cum_low so 4-bit
+        // wrap aliasing can never skip past an earlier unacknowledged boundary (Q23).
+        std::uint64_t target = 0;
+        for (std::uint64_t cand : tx_sent_ends_) {
+            const std::uint64_t c = std::min(tx_written_, cand);
+            if (c > tx_ack_bytes_ && static_cast<int>((c >> 4) & 0xFU) == d.cum_low &&
+                (target == 0 || c < target)) {
+                target = c;
             }
-            if (target == 0 && tx_written_ > tx_ack_bytes_ &&
-                static_cast<int>((tx_written_ >> 4) & 0xFU) == d.cum_low) {
-                target = tx_written_;
-            }
-            if (target == 0) return false;
-            last_heard_ = now_;
-            last_air_end_ = now_;
-            advance_tx_ack(target);
-            wake_tries_ = 0;
-            clear_rx();
-            if (tx_written_ > tx_ack_bytes_) {
-                send_continuing_data();
-            } else if (want_disc_) {
-                initiate_disc(want_disc_reason_);
-            } else {
-                phase_ = Phase::CONNECTED_IDLE;
-                last_scan_t_ = now_;
-                on_enter_connected_idle();
-            }
-            return true;
         }
-        sent_acked_ = true;
-        const std::int64_t tail = res->start + static_cast<std::int64_t>(tier1::L) * cpm::grid("c16r25")->T;
-        if (tail > 0 && static_cast<std::size_t>(tail) < rx_f_.size()) {
-            rx_f_.erase(rx_f_.begin(), rx_f_.begin() + static_cast<std::ptrdiff_t>(tail));
-            drop_rx_jobs();
-            rx_origin_ += tail;
+        if (target == 0 && tx_written_ > tx_ack_bytes_ &&
+            static_cast<int>((tx_written_ >> 4) & 0xFU) == d.cum_low) {
+            target = tx_written_;
+        }
+        if (target == 0) return false;
+        last_heard_ = now_;
+        last_air_end_ = now_;
+        advance_tx_ack(target);
+        wake_tries_ = 0;
+        clear_rx();
+        if (tx_written_ > tx_ack_bytes_) {
+            send_continuing_data();
+        } else if (want_disc_) {
+            initiate_disc(want_disc_reason_);
         } else {
-                rx_f_.clear();
-            rx_origin_ = rx_total_samps_;
+            phase_ = Phase::CONNECTED_IDLE;
+            last_scan_t_ = now_;
+            on_enter_connected_idle();
         }
-        phase_ = Phase::WAIT_DISC;
-        last_scan_t_ = now_;
-        last_idle_t1_scan_t_ = now_;
         return true;
     }
 
-    void on_rx_data_complete(bool was_wait_peer_data, double turn_s = TURN_S) {
-        if (continuing_) {
-            last_heard_ = now_;
-            last_air_end_ = now_;
-            wake_tries_ = 0;
-            // If we have outbound data, OOO gaps, or the peer's burst was only partially decoded,
-            // reply with an explicit 16-bit peer_ack + my_rx_mask burst rather than a 4-bit tier1 DATA_ACK.
-            const bool have_tx = (tx_written_ > tx_ack_bytes_) || !rx_ooo_.empty() || last_rx_partial_;
-            if (have_tx) {
-                clear_rx();
-                send_continuing_data(turn_s);
-                return;
-            }
-            if (want_disc_) {
-                initiate_disc(want_disc_reason_);
-                return;
-            }
-            if (!last_rx_had_data_) {
-                // Peer sent a 0-byte pure ACK burst and we have nothing to send: settle to CONNECTED_IDLE.
-                clear_rx();
-                phase_ = Phase::CONNECTED_IDLE;
-                last_scan_t_ = now_;
-                on_enter_connected_idle();
-                return;
-            }
-            // Peer sent data, we have nothing to send and no OOO gaps: ACK and enter CONNECTED_IDLE.
-            // All SC-FDE rungs use a 1-CW 0-byte explicit SC-FDE ACK carrying exact 16-bit peer_ack,
-            // avoiding 4-bit tier-1 256-byte wrap aliasing on multi-CW bursts (Q23).
+    void on_rx_data_complete(bool /*was_wait_peer_data*/, double turn_s = TURN_S) {
+        last_heard_ = now_;
+        last_air_end_ = now_;
+        wake_tries_ = 0;
+        // If we have outbound data, OOO gaps, or the peer's burst was only partially decoded,
+        // reply with an explicit 16-bit peer_ack + my_rx_mask burst rather than a 4-bit tier1 DATA_ACK.
+        const bool have_tx = (tx_written_ > tx_ack_bytes_) || !rx_ooo_.empty() || last_rx_partial_;
+        if (have_tx) {
             clear_rx();
-            if (is_sc2000_rung(rung_)) {
-                const int saved = rung_;
-                rung_ = std::max(rung_, 5);  // sc2000-qpsk-r1/3 for rungs 0..5, r1/5 for rung 6
-                send_data(Phase::CONNECTED_IDLE, turn_s);
-                rung_ = saved;
-            } else if (is_sc500_rung(rung_)) {
-                const int saved = rung_;
-                rung_ = std::max(rung_, 10);  // sc500-qpsk-r1/3 for rungs 7..10, r1/5 for rung 11
-                send_data(Phase::CONNECTED_IDLE, turn_s);
-                rung_ = saved;
-            } else {
-                const auto t1_key = wire::tier1_key(session_key_, my_dir(), 20);
-                const auto w = wire::pack_data_ack(static_cast<int>((rx_delivered_ >> 4) & 0xFU), mode6_of_rung(rung_));
-                schedule_tx_tier1(w, t1_key, agreed_cap_, turn_s, Phase::CONNECTED_IDLE);
-            }
+            send_continuing_data(turn_s);
             return;
         }
-
-        if (!multi_burst_) {
-            if (was_wait_peer_data || sent_acked_) {
-                sent_acked_ = true;
-                const auto t1_key = wire::tier1_key(session_key_, 0, 20);
-                const auto w = wire::pack_data_ack(1, mode6_of_rung(rung_));
-                clear_rx();
-                schedule_tx_tier1(w, t1_key, agreed_cap_, turn_s, Phase::WAIT_DISC);
-            } else {
-                clear_rx();
-                send_data(Phase::WAIT_DATA_ACK, turn_s);
-            }
+        if (want_disc_) {
+            initiate_disc(want_disc_reason_);
             return;
         }
-        if (got_.size() >= payload_.size() && tx_ack_bytes_ >= payload_.size()) {
-            sent_acked_ = true;
+        if (!last_rx_had_data_) {
+            // Peer sent a 0-byte pure ACK burst and we have nothing to send: settle to CONNECTED_IDLE.
             clear_rx();
-            if (!last_rx_had_data_) {
-                phase_ = Phase::WAIT_DISC;
-                last_scan_t_ = now_;
-                last_idle_t1_scan_t_ = now_;
-            } else if (is_sc2000_rung(rung_) && rung_ <= 4) {
-                rung_ = 5;
-                send_data(Phase::WAIT_DISC, turn_s);
-            } else {
-                const auto t1_key = wire::tier1_key(session_key_, 0, 20);
-                const auto w = wire::pack_data_ack(1, mode6_of_rung(rung_));
-                schedule_tx_tier1(w, t1_key, agreed_cap_, turn_s, Phase::WAIT_DISC);
-            }
+            phase_ = Phase::CONNECTED_IDLE;
+            last_scan_t_ = now_;
+            on_enter_connected_idle();
             return;
         }
-        const auto offs = select_tx_offsets(rung_, payload_.size(), tx_ack_bytes_, peer_rx_mask_, peer_ack_rung_);
-        const int net_pb = std::max(1, rung_cw_payload_bytes(rung_) - rung_multi_hdr_bytes(rung_));
-        const std::uint64_t last_off = offs.empty() ? payload_.size() : offs.back();
-        bool any_left_after = false;
-        if (last_off < payload_.size()) {
-            const std::uint16_t mask = (peer_ack_rung_ == rung_) ? peer_rx_mask_ : 0U;
-            for (int k = 0; ; ++k) {
-                const std::uint64_t off = tx_ack_bytes_ + static_cast<std::uint64_t>(k * net_pb);
-                if (off >= payload_.size()) break;
-                if (off <= last_off) continue;
-                if (k >= 1 && k <= 16 && ((mask >> (k - 1)) & 1U) != 0U) continue;
-                any_left_after = true;
-                break;
-            }
-        }
-        const bool peer_will_finish = (got_.size() >= payload_.size()) && !any_left_after;
+        // Peer sent data, we have nothing to send and no OOO gaps: ACK and enter CONNECTED_IDLE.
+        // All SC-FDE rungs use a 1-CW 0-byte explicit SC-FDE ACK carrying exact 16-bit peer_ack,
+        // avoiding 4-bit tier-1 256-byte wrap aliasing on multi-CW bursts (Q23).
         clear_rx();
-        send_data(peer_will_finish ? Phase::WAIT_DATA_ACK : Phase::WAIT_PEER_DATA, turn_s);
+        if (is_sc2000_rung(rung_)) {
+            const int saved = rung_;
+            rung_ = std::max(rung_, 5);  // sc2000-qpsk-r1/3 for rungs 0..5, r1/5 for rung 6
+            send_data(Phase::CONNECTED_IDLE, turn_s);
+            rung_ = saved;
+        } else if (is_sc500_rung(rung_)) {
+            const int saved = rung_;
+            rung_ = std::max(rung_, 10);  // sc500-qpsk-r1/3 for rungs 7..10, r1/5 for rung 11
+            send_data(Phase::CONNECTED_IDLE, turn_s);
+            rung_ = saved;
+        } else {
+            const auto t1_key = wire::tier1_key(session_key_, my_dir(), 20);
+            const auto w = wire::pack_data_ack(static_cast<int>((rx_delivered_ >> 4) & 0xFU), mode6_of_rung(rung_));
+            schedule_tx_tier1(w, t1_key, agreed_cap_, turn_s, Phase::CONNECTED_IDLE);
+        }
     }
 
     void send_connect() {
@@ -3028,22 +2701,12 @@ private:
 
     void send_disc() {
         ++disc_attempt_;
-        if (continuing_) {
-            if (disc_attempt_ > DISC_TRIES || (disc_attempt_ > 1 && now_ - disc_started_at_ >= DISC_BUDGET_S)) {
-                close_with_reason(std::string(disc_reason_str(disc_reason_)) + " unconfirmed");
-                return;
-            }
-            const auto key = wire::tier1_key(session_key_, my_dir(), 50 + disc_attempt_);
-            schedule_tx_tier1(wire::pack_disc(disc_attempt_, disc_reason_), key, agreed_cap_, TURN_S, Phase::WAIT_DISC_ACK);
+        if (disc_attempt_ > DISC_TRIES || (disc_attempt_ > 1 && now_ - disc_started_at_ >= DISC_BUDGET_S)) {
+            close_with_reason(std::string(disc_reason_str(disc_reason_)) + " unconfirmed");
             return;
         }
-        if (disc_attempt_ > 4) {
-            phase_ = Phase::CLOSED;
-            closed_ = true;
-            return;
-        }
-        const auto key = wire::tier1_key(session_key_, 0, 50 + disc_attempt_);
-        schedule_tx_tier1(wire::pack_disc(disc_attempt_), key, agreed_cap_, TURN_S, Phase::WAIT_DISC_ACK);
+        const auto key = wire::tier1_key(session_key_, my_dir(), 50 + disc_attempt_);
+        schedule_tx_tier1(wire::pack_disc(disc_attempt_, disc_reason_), key, agreed_cap_, TURN_S, Phase::WAIT_DISC_ACK);
     }
 
     void send_data(Phase next_phase, double turn_s = TURN_S) {
@@ -3051,7 +2714,7 @@ private:
         pending_data_crc_mask_ = session_key_ & 0xFFFFU;
         pending_tx_cap_ = agreed_cap_;
         pending_tx_off_ = tx_ack_bytes_;
-        pending_peer_ack_ = continuing_ ? rx_delivered_ : static_cast<std::uint64_t>(got_.size());
+        pending_peer_ack_ = rx_delivered_;
         pending_my_rx_mask_ = compute_my_rx_mask(rung_);
         pending_peer_rx_mask_ = peer_rx_mask_;
         pending_peer_ack_rung_ = peer_ack_rung_;
@@ -3059,62 +2722,24 @@ private:
                              std::string(LADDER[static_cast<std::size_t>(rung_)].name));
     }
 
-    bool try_rx_connect(std::optional<double> near_cfo = std::nullopt, const char* only_grid = nullptr) {
+    bool try_rx_connect(const char* only_grid = nullptr) {
         for (const char* gname : {"c8r50", "c16r25"}) {
             if (only_grid && std::string_view(gname) != only_grid) continue;
-            std::vector<double> cfos;
-            if (near_cfo.has_value()) {
-                const double step = cpm::grid(gname)->rate / 4.0;
-                for (int k = -RESYNC_CFO_STEPS; k <= RESYNC_CFO_STEPS; ++k) cfos.push_back(*near_cfo + k * step);
-            }
-            const auto res = search_connect_tracked(gname, cfos);
+            const auto res = search_connect_tracked(gname);
             if (!res.has_value()) continue;
             const auto cf = wire::ConnectFrame::unpack(res->payload);
-            if (continuing_) {
-                if (!matches_my_call(cf.callee_u32, cf.callee_is_hash())) continue;
-                if (cf.version != wire::WIRE_VERSION) {
-                    const auto key = wire::tier1_key(cf.session_key(), 1, 1);
-                    clear_rx();
-                    schedule_tx_tier1(wire::pack_connect_nak(wire::NAK_VERSION, cf.nonce), key,
-                                      std::min<int>(cf.cap, cap_), TURN_S, Phase::LISTEN);
-                    return true;
-                }
-                accept_incoming_connect(cf, gname, *res);
+            if (!matches_my_call(cf.callee_u32, cf.callee_is_hash())) continue;
+            if (cf.version != wire::WIRE_VERSION) {
+                const auto key = wire::tier1_key(cf.session_key(), 1, 1);
+                clear_rx();
+                schedule_tx_tier1(wire::pack_connect_nak(wire::NAK_VERSION, cf.nonce), key,
+                                  std::min<int>(cf.cap, cap_), TURN_S, Phase::LISTEN);
                 return true;
             }
-            if (!wire::call_matches(cf.callee_u32, cf.callee_is_hash(), call_)) continue;
-            session_key_ = cf.session_key();
-            peer_cfo_ = res->cfo;
-            agreed_cap_ = std::min<int>(cf.cap, cap_);
-            rung_ = pick_initial_rung(gname, res->snr_est, res->spread_est, agreed_cap_, pep_, multi_burst_);
-            init_spread_est_ = res->spread_est;
-            if (res->spread_est >= 1.0) {
-                scfde_fade_ewma_ = 2.5;
-                scfde_fade_inited_ = true;
-            }
-            connected_ = true;
-            const auto t1_key = wire::tier1_key(session_key_, 1, 0);
-            const auto w = wire::pack_connect_ack(mode6_of_rung(rung_), agreed_cap_, 1);
-            const bool use_fast_ack = (std::string_view(gname) == "c8r50" && agreed_cap_ >= 2 &&
-                                       res->snr_est >= 7.0 && res->spread_est <= 0.5 && std::abs(res->cfo) <= 10.0);
-            clear_rx();
-            if (use_fast_ack) {
-                schedule_tx_scfde_connect_ack(w, TURN_S, Phase::WAIT_DATA);
-            } else {
-                schedule_tx_tier1(w, t1_key, agreed_cap_, TURN_S, Phase::WAIT_DATA);
-            }
+            accept_incoming_connect(cf, gname, *res);
             return true;
         }
         return false;
-    }
-
-    std::optional<tier1::ReceiveResult> try_rx_tier1(int direction, int epoch, std::span<const double> cfo_list) {
-        const std::array<std::uint32_t, 1> keys = {wire::tier1_key(session_key_, direction, epoch)};
-        const std::int64_t hi_max = static_cast<std::int64_t>(rx_f_.size()) - static_cast<std::int64_t>(tier1::L) * cpm::grid("c16r25")->T - 1;
-        if (hi_max <= 0) return std::nullopt;
-        const std::int64_t hi = std::min<std::int64_t>(hi_max, reply_window_hi());
-        const auto mk = t1_paced(T1Site::rx_t1, 0, hi, cfo_list, keys, false);
-        return mk.has_value() ? std::optional<tier1::ReceiveResult>(mk->rx) : std::nullopt;
     }
 
     std::optional<tier1::ReceiveResult> try_rx_tier1_linked(int direction, int epoch, std::int64_t lo_floor) {
@@ -3169,7 +2794,7 @@ private:
                         agreed_cap_ = d.cap_agreed;
                         peer_cfo_ = res.cfo;
                         rung_ = rung_from_mode6(d.mode6);
-                        if (continuing_ && res.mer_db > -50.0) session_snr_ = res.mer_db;
+                        if (res.mer_db > -50.0) session_snr_ = res.mer_db;
                         emit_burst_log(res.spec ? res.spec->name : "sc2000-qpsk-r1/3", 1, false,
                                        res.mer_db > -50.0 ? std::optional<double>(res.mer_db) : std::nullopt, 1, 0);
                         return true;
@@ -3184,12 +2809,12 @@ private:
 
     bool try_rx_data() {
         if (try_rx_scfde()) return true;
-        if (multi_burst_ && (!scfde_pending_.empty() || !pending_scfde_decs_.empty())) return false;
+        if (!scfde_pending_.empty() || !pending_scfde_decs_.empty()) return false;
         return try_rx_cpm();
     }
 
     void try_chase_combine_scfde(scfde::ReceiveResult& res) {
-        if (!multi_burst_ || res.spec == nullptr || res.cw_llrs.size() != res.crc_ok.size()) return;
+        if (res.spec == nullptr || res.cw_llrs.size() != res.crc_ok.size()) return;
         const auto* sub = config::submode(res.spec->submode_name);
         if (!sub) return;
         const auto& cspec = codes::spec(*sub);
@@ -3257,7 +2882,7 @@ private:
         }
         // If a third-party SC-FDE broadcast burst arrives during a session, re-decode its already-demapped
         // LLRs under BCAST_CRC_MASK without re-equalizing or disturbing the active session.
-        if (continuing_ && !bcast_groups_.empty() && res.spec != nullptr) {
+        if (!bcast_groups_.empty() && res.spec != nullptr) {
             const auto bres = scfde::redecode_llrs(res, BCAST_CRC_MASK);
             if (!bres.crc_ok.empty() && bres.crc_ok[0] &&
                 bres.payloads[0].size() >= 7U &&
@@ -3356,27 +2981,14 @@ private:
         if (crc_ok.empty() || payloads.size() != crc_ok.size()) return false;
         std::size_t n_ok = 0;
         for (bool ok : crc_ok) if (ok) ++n_ok;
-        if (!multi_burst_) {
-            if (n_ok != crc_ok.size()) return false;
-            got_.clear();
-            for (const auto& p : payloads) got_.insert(got_.end(), p.begin(), p.end());
-            if (got_.size() > payload_.size()) got_.resize(payload_.size());
-            last_rx_had_data_ = true;
-            peer_cfo_ = cfo;
-            if (!spec_name.empty()) {
-                const int idx = rung_from_name(spec_name);
-                if (idx >= 0) rung_ = idx;
-            }
-            return true;
-        }
         if (n_ok == 0) return false;
         const int rx_rung = !spec_name.empty() ? rung_from_name(spec_name) : rung_;
-        const int hdr_b = rung_multi_hdr_bytes((rx_rung >= 0) ? rx_rung : rung_, continuing_);
+        const int hdr_b = rung_multi_hdr_bytes((rx_rung >= 0) ? rx_rung : rung_);
         std::uint64_t best_peer_ack = tx_ack_bytes_;
         std::uint16_t best_peer_mask = peer_rx_mask_;
         int best_peer_rung = peer_ack_rung_;
         auto merge_ack = [&](std::uint16_t wire_ack, std::uint16_t peer_mask) {
-            std::uint64_t peer_ack = continuing_ ? unwrap_u16(wire_ack, tx_ack_bytes_) : static_cast<std::uint64_t>(wire_ack);
+            std::uint64_t peer_ack = unwrap_u16(wire_ack, tx_ack_bytes_);
             peer_ack = std::min(tx_written_, peer_ack);
             if (peer_ack > best_peer_ack) {
                 best_peer_ack = peer_ack;
@@ -3400,35 +3012,21 @@ private:
                 : static_cast<std::uint16_t>(0);
             merge_ack(wire_peer_ack, peer_mask);
 
-            if (continuing_) {
-                const std::size_t data_len = static_cast<std::size_t>(payloads[i][static_cast<std::size_t>(hdr_b - 2)]) |
-                                             (static_cast<std::size_t>(payloads[i][static_cast<std::size_t>(hdr_b - 1)]) << 8);
-                const std::size_t avail = payloads[i].size() - static_cast<std::size_t>(hdr_b);
-                const std::size_t keep = std::min(data_len, avail);
-                if (keep > 0) {
-                    any_data_cw = true;
-                    const std::uint64_t tx_off = unwrap_u16(wire_tx_off, rx_delivered_);
-                    if (tx_off <= rx_delivered_ + 32768ULL && tx_off + keep > rx_delivered_) {
-                        const std::size_t clip = (tx_off < rx_delivered_) ? static_cast<std::size_t>(rx_delivered_ - tx_off) : 0U;
-                        const std::uint64_t seg_off = tx_off + clip;
-                        std::vector<std::uint8_t> seg(
-                            payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + clip),
-                            payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + keep));
-                        auto it = rx_ooo_.find(seg_off);
-                        if (it == rx_ooo_.end() || seg.size() > it->second.size()) rx_ooo_[seg_off] = std::move(seg);
-                    }
-                }
-            } else {
-                const std::size_t tx_off = wire_tx_off;
-                if (tx_off < payload_.size()) {
-                    const std::size_t avail = payloads[i].size() - static_cast<std::size_t>(hdr_b);
-                    const std::size_t keep = std::min(avail, payload_.size() - tx_off);
-                    if (keep > 0) {
-                        any_data_cw = true;
-                        std::vector<std::uint8_t> seg(payloads[i].begin() + hdr_b, payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + keep));
-                        auto it = rx_ooo_.find(tx_off);
-                        if (it == rx_ooo_.end() || seg.size() > it->second.size()) rx_ooo_[tx_off] = std::move(seg);
-                    }
+            const std::size_t data_len = static_cast<std::size_t>(payloads[i][static_cast<std::size_t>(hdr_b - 2)]) |
+                                         (static_cast<std::size_t>(payloads[i][static_cast<std::size_t>(hdr_b - 1)]) << 8);
+            const std::size_t avail = payloads[i].size() - static_cast<std::size_t>(hdr_b);
+            const std::size_t keep = std::min(data_len, avail);
+            if (keep > 0) {
+                any_data_cw = true;
+                const std::uint64_t tx_off = unwrap_u16(wire_tx_off, rx_delivered_);
+                if (tx_off <= rx_delivered_ + 32768ULL && tx_off + keep > rx_delivered_) {
+                    const std::size_t clip = (tx_off < rx_delivered_) ? static_cast<std::size_t>(rx_delivered_ - tx_off) : 0U;
+                    const std::uint64_t seg_off = tx_off + clip;
+                    std::vector<std::uint8_t> seg(
+                        payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + clip),
+                        payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + keep));
+                    auto it = rx_ooo_.find(seg_off);
+                    if (it == rx_ooo_.end() || seg.size() > it->second.size()) rx_ooo_[seg_off] = std::move(seg);
                 }
             }
         }
@@ -3439,58 +3037,36 @@ private:
         peer_rx_mask_ = best_peer_mask;
         peer_ack_rung_ = best_peer_rung;
 
-        if (continuing_) {
-            const std::uint64_t before = rx_delivered_;
-            while (true) {
-                auto it = rx_ooo_.lower_bound(rx_delivered_);
-                if (it != rx_ooo_.begin()) {
-                    auto prev = std::prev(it);
-                    if (prev->first <= rx_delivered_ && prev->first + prev->second.size() > rx_delivered_) {
-                        const std::size_t skip = static_cast<std::size_t>(rx_delivered_ - prev->first);
-                        rx_out_.insert(rx_out_.end(), prev->second.begin() + static_cast<std::ptrdiff_t>(skip), prev->second.end());
-                        rx_delivered_ += prev->second.size() - skip;
-                        rx_ooo_.erase(prev);
-                        continue;
-                    }
-                }
-                if (it != rx_ooo_.end() && it->first == rx_delivered_) {
-                    rx_out_.insert(rx_out_.end(), it->second.begin(), it->second.end());
-                    rx_delivered_ += it->second.size();
-                    rx_ooo_.erase(it);
+        const std::uint64_t before = rx_delivered_;
+        while (true) {
+            auto it = rx_ooo_.lower_bound(rx_delivered_);
+            if (it != rx_ooo_.begin()) {
+                auto prev = std::prev(it);
+                if (prev->first <= rx_delivered_ && prev->first + prev->second.size() > rx_delivered_) {
+                    const std::size_t skip = static_cast<std::size_t>(rx_delivered_ - prev->first);
+                    rx_out_.insert(rx_out_.end(), prev->second.begin() + static_cast<std::ptrdiff_t>(skip), prev->second.end());
+                    rx_delivered_ += prev->second.size() - skip;
+                    rx_ooo_.erase(prev);
                     continue;
                 }
-                break;
             }
-            if (rx_delivered_ > before || any_data_cw) {
-                last_data_t_ = now_;
-                no_progress_bursts_ = 0;
+            if (it != rx_ooo_.end() && it->first == rx_delivered_) {
+                rx_out_.insert(rx_out_.end(), it->second.begin(), it->second.end());
+                rx_delivered_ += it->second.size();
+                rx_ooo_.erase(it);
+                continue;
             }
-        } else {
-            while (got_.size() < payload_.size()) {
-                auto it = rx_ooo_.lower_bound(got_.size());
-                if (it != rx_ooo_.begin()) {
-                    auto prev = std::prev(it);
-                    if (prev->first <= got_.size() && prev->first + prev->second.size() > got_.size()) {
-                        const std::size_t skip = static_cast<std::size_t>(got_.size() - prev->first);
-                        got_.insert(got_.end(), prev->second.begin() + static_cast<std::ptrdiff_t>(skip), prev->second.end());
-                        rx_ooo_.erase(prev);
-                        continue;
-                    }
-                }
-                if (it != rx_ooo_.end() && it->first == got_.size()) {
-                    got_.insert(got_.end(), it->second.begin(), it->second.end());
-                    rx_ooo_.erase(it);
-                    continue;
-                }
-                break;
-            }
-            if (got_.size() > payload_.size()) got_.resize(payload_.size());
+            break;
+        }
+        if (rx_delivered_ > before || any_data_cw) {
+            last_data_t_ = now_;
+            no_progress_bursts_ = 0;
         }
 
         peer_cfo_ = cfo;
-        // In continuing mode, a 0-byte pure ACK burst (sent at sc2000-qpsk-r1/3 for robustness)
+        // A 0-byte pure ACK burst (sent at sc2000-qpsk-r1/3 for robustness)
         // must not knock the data sender back down from higher rungs like sc2000-64l-r3/4.
-        if (rx_rung >= 0 && (!continuing_ || any_data_cw)) rung_ = rx_rung;
+        if (rx_rung >= 0 && any_data_cw) rung_ = rx_rung;
         if (is_scfde_rung(rung_)) {
             scfde_ever_ok_ = true;
             scfde_floor_retries_ = 0;
@@ -3504,13 +3080,13 @@ private:
             }
         }
         if (stepup_from_ >= 0) {
-            if ((!continuing_ || any_data_cw) && rx_rung > stepup_to_) {
+            if (any_data_cw && rx_rung > stepup_to_) {
                 // Peer stepped us back down after a step-up: record failure and back off.
                 ++stepup_fails_[static_cast<std::size_t>(stepup_from_)];
                 stepup_from_ = -1;
-            } else if ((!continuing_ || any_data_cw) && rung_ == stepup_to_ && n_ok * 2 >= crc_ok.size()) {
+            } else if (any_data_cw && rung_ == stepup_to_ && n_ok * 2 >= crc_ok.size()) {
                 stepup_from_ = -1;
-            } else if (continuing_ && !any_data_cw && best_peer_ack > prev_tx_ack && rung_ == stepup_to_) {
+            } else if (!any_data_cw && best_peer_ack > prev_tx_ack && rung_ == stepup_to_) {
                 stepup_from_ = -1;
             }
         }
@@ -3535,7 +3111,7 @@ private:
 
         if (n_ok * 2 < crc_ok.size()) {
             step_down_rung();
-        } else if (n_ok == crc_ok.size() && is_scfde_rung(rung_) && mer_db > -50.0 && (!continuing_ || any_data_cw)) {
+        } else if (n_ok == crc_ok.size() && is_scfde_rung(rung_) && mer_db > -50.0 && any_data_cw) {
             const int prv = prev_rung(rung_);
             double req_mer = 999.0;
             if (prv == 5) req_mer = 1.5;
@@ -3598,7 +3174,7 @@ private:
         else if (rname.starts_with("fsk16r25")) grids = {"c16r25"};
         else if (agreed_cap_ == 0) grids = {"c8r50", "c16r25"};
         else grids = {"c32r62", "c8r50", "c16r25"};
-        if (multi_burst_ && !is_scfde_rung(rung_)) {
+        if (!is_scfde_rung(rung_)) {
             const int up = prev_rung(rung_);
             const std::string_view upn = LADDER[static_cast<std::size_t>(up)].name;
             if (up != rung_ && !is_scfde_rung(up) && cpm_step_up_possible(rname, upn)) {
@@ -3609,8 +3185,8 @@ private:
         }
 
         const std::size_t turn_gi = static_cast<std::size_t>(scan_tick_) % grids.size();
-        const double cpm_delay_s = multi_burst_ ? 9.5 : 5.5;
-        const bool bcast_cpm_now = continuing_ && !bcast_groups_.empty() && (phase_ == Phase::CONNECTED_IDLE);
+        constexpr double cpm_delay_s = 9.5;
+        const bool bcast_cpm_now = !bcast_groups_.empty() && (phase_ == Phase::CONNECTED_IDLE);
         const bool allow_search = (!is_scfde_rung(rung_) || buf_s >= cpm_delay_s || bcast_cpm_now);
 
         for (std::size_t gi = 0; gi < grids.size(); ++gi) {
@@ -3628,7 +3204,7 @@ private:
                 const std::int64_t hdr1 = cpm::hdr_span(g, 1);
                 cs.scanned = std::max(cs.scanned, rx_origin_);
                 const std::int64_t hi_abs_full = rx_origin_ + static_cast<std::int64_t>(rx_f_.size()) - hdr1;
-                const std::int64_t hi_abs = multi_burst_ ? std::min(hi_abs_full, cs.scanned + 16000) : hi_abs_full;
+                const std::int64_t hi_abs = std::min(hi_abs_full, cs.scanned + 16000);
                 if (hi_abs > cs.scanned) {
                     const std::int64_t lo_rel = cs.scanned - rx_origin_;
                     const std::int64_t hi_rel = hi_abs - rx_origin_;
@@ -3668,9 +3244,6 @@ private:
                 if (!st_ptr && lk_rel.start < 0) continue;
 
                 auto r = st_ptr ? st_ptr->finish(rx_view(st_ptr->abs_base)) : receive_now(g, rx_f_, lk_rel);
-                if (std::getenv("ENGINEF_DEBUG"))
-                    std::fprintf(stderr, "[enginef %s %.1f s] finish: n_cw %d ctl %d stream %d\n", call_.c_str(), now_, r.n_cw,
-                                 r.n_ctl_slots, st_ptr ? 1 : 0);
                 const int n_data = r.n_cw - r.n_ctl_slots;
                 if (n_data <= 0) continue;
                 PendingCpmDecode dec_job;
@@ -3696,7 +3269,7 @@ private:
         auto& d = *pending_cpm_dec_;
         // Check CPM control CW bit 7 on the first tick so third-party CPM broadcasts arriving
         // during an active session are routed to the broadcast path without disturbing the session.
-        if (d.next_cw == 0 && !d.for_bcast && continuing_ && !bcast_groups_.empty() && !d.r.soft.empty()) {
+        if (d.next_cw == 0 && !d.for_bcast && !bcast_groups_.empty() && !d.r.soft.empty()) {
             const auto& g = cpm::grid_of(*d.r.spec);
             const auto& c_ctl = codes::spec(cpm::ctl(g));
             const auto& csv = d.r.soft[0];
@@ -3754,7 +3327,7 @@ private:
             return false;
         }
         std::optional<std::pair<std::uint16_t, std::uint16_t>> ctl_ack;
-        if (multi_burst_) {
+        {
             const auto& g = cpm::grid_of(*done.r.spec);
             const auto meas = measure_f(g, done.r.E, static_cast<int>(done.r.E.rows));
             cpm_meas_ = std::pair<double, double>{meas.snr_est, meas.spread_est};
@@ -3780,15 +3353,12 @@ private:
         return false;
     }
 
-    int idx_;
-    bool continuing_ = false;
     bool is_caller_ = true;
     std::string call_;
     std::vector<std::string> aliases_;
     std::string peer_;
     std::string callee_;
     std::vector<std::uint8_t> payload_;
-    bool multi_burst_ = false;
     int cap_;
     int agreed_cap_;
     bool pep_;
@@ -3797,7 +3367,6 @@ private:
     double now_ = 0.0;
     Phase phase_ = Phase::IDLE;
     bool connected_ = false;
-    std::vector<std::uint8_t> got_;
     arq::Bytes rx_out_;
     std::vector<std::string> events_;
     struct SoftEntry {
@@ -3829,7 +3398,6 @@ private:
     double last_cpm_spread_ = 0.0;
     int stepup_from_ = -1, stepup_to_ = -1;
     std::array<int, LADDER.size()> stepup_fails_{};
-    bool sent_acked_ = false;
     bool closed_ = false;
 
     // Continuing-session state
@@ -3861,18 +3429,11 @@ private:
     double last_idle_conn_scan_t_ = 0.0;
     std::optional<double> session_snr_;
 
-    // Transmitter / Station integration
-    bool stream_tx_ = false;
-    double ptt_delay_s_ = 0.0;
-    double last_stream_chunk_t_ = -1.0;
+    // Station integration
     std::atomic<double> tx_latency_s_{0.0};
     std::atomic<bool> channel_busy_now_{false};
-    std::vector<SoloEngineF::TxChunk> tx_chunks_;
-    bool tx_abort_pending_ = false;
     std::optional<std::string> pending_tx_submode_;
     std::optional<std::string> active_tx_submode_;
-    std::function<void(const arq::BurstHeard&)> on_burst_;
-    std::function<void(int, int)> on_decoded_;
 
     std::uint16_t nonce_ = 1;
     std::uint32_t session_key_ = 0;
@@ -3974,7 +3535,6 @@ private:
     int scan_tick_ = 0;
     int conn_ack_cfo_idx_ = 0;
     std::optional<ReplyWindow> data_ack_miss_;
-    bool resync_due_ = false;
     std::unique_ptr<sff::StreamDetectorF> scfde_det_;  // the port's float detector (proto/scfdef)
     std::string scfde_band_;
     bool scfde_det_dirty_ = false;
@@ -3997,33 +3557,17 @@ struct SoloEngineF::Impl {
     explicit Impl(Args&&... args) : st(std::forward<Args>(args)...) {}
 };
 
-SoloEngineF::SoloEngineF(int idx, std::string call, std::vector<std::uint8_t> payload, int cap, std::uint64_t seed, bool pep)
-    : impl_(std::make_unique<Impl>(idx, std::move(call), std::move(payload), cap, seed, pep)) {}
 SoloEngineF::SoloEngineF(std::string call, int cap, std::uint64_t seed, bool pep)
     : impl_(std::make_unique<Impl>(std::move(call), cap, seed, pep)) {}
 SoloEngineF::~SoloEngineF() = default;
-SoloEngineF::SoloEngineF(SoloEngineF&&) noexcept = default;
-SoloEngineF& SoloEngineF::operator=(SoloEngineF&&) noexcept = default;
 
-bool SoloEngineF::connected() const { return impl_->st.connected(); }
-const std::vector<std::uint8_t>& SoloEngineF::got() const { return impl_->st.got(); }
-bool SoloEngineF::sent_acked() const { return impl_->st.sent_acked(); }
-bool SoloEngineF::closed() const { return impl_->st.closed(); }
-void SoloEngineF::start_connect(std::string callee, int cap) { impl_->st.start_connect(std::move(callee), cap); }
-void SoloEngineF::start_disconnect() { impl_->st.start_disconnect(); }
 std::array<double, SoloEngineF::BLOCK> SoloEngineF::step(std::span<const double> rx_8k) {
     std::fill(std::begin(eprof().step), std::end(eprof().step), 0);
     return impl_->st.step(rx_8k);
 }
 
 bool SoloEngineF::ptt() const { return impl_->st.ptt(); }
-void SoloEngineF::set_stream_tx(bool on) { impl_->st.set_stream_tx(on); }
-std::vector<SoloEngineF::TxChunk> SoloEngineF::take_tx_chunks() { return impl_->st.take_tx_chunks(); }
-bool SoloEngineF::take_tx_abort() { return impl_->st.take_tx_abort(); }
-void SoloEngineF::set_ptt_delay(double s) { impl_->st.set_ptt_delay(s); }
 void SoloEngineF::set_tx_latency(double s) { impl_->st.set_tx_latency(s); }
-void SoloEngineF::set_on_burst(std::function<void(const arq::BurstHeard&)> cb) { impl_->st.set_on_burst(std::move(cb)); }
-void SoloEngineF::set_on_decoded(std::function<void(int, int)> cb) { impl_->st.set_on_decoded(std::move(cb)); }
 
 double SoloEngineF::now() const { return impl_->st.now(); }
 arq::SessionState SoloEngineF::state() const { return impl_->st.state(); }
