@@ -7,6 +7,7 @@
 //           lags the rings instead of the air).
 // The console is UART0 (the COM jack); every STATS_S it prints the heap and the modem loop's timing.
 #include <atomic>
+#include <exception>
 #include <new>
 #include <cinttypes>
 #include <cstdint>
@@ -25,6 +26,7 @@
 
 #include "esp_app_desc.h"
 #include "esp_cpu.h"
+#include "esp_attr.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_rom_sys.h"
@@ -68,6 +70,11 @@ solo::esp32::HostBridge g_bridge;
 solo::esp32::RadioState g_radio;
 link8k_t g_link;
 solo::esp32::AudioRings* g_rings = nullptr;  // in PSRAM (about 41 KB)
+TaskHandle_t g_h_modem = nullptr, g_h_net = nullptr, g_h_audio = nullptr, g_h_stats = nullptr, g_h_maint = nullptr;
+
+constexpr std::uint32_t CRASH_MAGIC = 0xC0DEF00Du;
+RTC_NOINIT_ATTR std::uint32_t g_crash_magic;
+RTC_NOINIT_ATTR char g_crash_msg[128];
 
 // the engine task's timing since the last stats line (core 1 writes, the stats task reads and resets): steps, the
 // longest engine_step_available call, time busy
@@ -157,16 +164,25 @@ void modem_task(void*) {
     host.bcast = &bcast;
     ProfEngine pe{*eng};
     for (;;) {
-        const std::int64_t t0 = esp_timer_get_time();
-        const std::size_t ran = solo::esp32::engine_step_available(pe, &host, &g_bridge, g_radio, *g_rings);
-        if (ran == 0) {
-            vTaskDelay(1);  // nothing to step: wait for the next audio block
-            continue;
+        try {
+            const std::int64_t t0 = esp_timer_get_time();
+            const std::size_t ran = solo::esp32::engine_step_available(pe, &host, &g_bridge, g_radio, *g_rings);
+            if (ran == 0) {
+                vTaskDelay(1);  // nothing to step: wait for the next audio block
+                continue;
+            }
+            const auto dt = static_cast<std::uint32_t>(esp_timer_get_time() - t0);
+            g_steps.fetch_add(static_cast<std::uint32_t>(ran), std::memory_order_relaxed);
+            g_busy_us.fetch_add(dt, std::memory_order_relaxed);
+            if (dt > g_worst_us.load(std::memory_order_relaxed)) g_worst_us.store(dt, std::memory_order_relaxed);
+        } catch (const std::exception& ex) {
+            std::snprintf(g_crash_msg, sizeof g_crash_msg, "exc: %s (int=%u psram=%u)", ex.what(),
+                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            g_crash_magic = CRASH_MAGIC;
+            ESP_LOGE(TAG, "modem_task %s", g_crash_msg);
+            abort();
         }
-        const auto dt = static_cast<std::uint32_t>(esp_timer_get_time() - t0);
-        g_steps.fetch_add(static_cast<std::uint32_t>(ran), std::memory_order_relaxed);
-        g_busy_us.fetch_add(dt, std::memory_order_relaxed);
-        if (dt > g_worst_us.load(std::memory_order_relaxed)) g_worst_us.store(dt, std::memory_order_relaxed);
     }
 }
 
@@ -291,7 +307,7 @@ const char* reset_reason_str(esp_reset_reason_t r) {
 void handle_stats(int c) {
     const esp_partition_t* run = esp_ota_get_running_partition();
     const esp_app_desc_t* app = esp_app_get_description();
-    char eng[256], prof[512];
+    static char eng[256], prof[512], out[1536];
     taskENTER_CRITICAL(&g_stats_mux);
     std::strncpy(eng, g_last_engine_line, sizeof eng - 1), eng[sizeof eng - 1] = '\0';
     std::strncpy(prof, g_last_prof_line, sizeof prof - 1), prof[sizeof prof - 1] = '\0';
@@ -301,22 +317,25 @@ void handle_stats(int c) {
     std::uint32_t nomem = 0, other = 0, noack = 0, qfull = 0;
     int last = 0;
     link8k_espnow_counters(&nomem, &other, &last, &noack, &qfull);
-    char out[1280];
+    auto hwm = [](TaskHandle_t h) -> unsigned { return h ? (unsigned)uxTaskGetStackHighWaterMark(h) : 0u; };
+    const char* crash = (g_crash_magic == CRASH_MAGIC) ? g_crash_msg : "none";
     const int m = std::snprintf(
         out, sizeof out,
-        "app: %s %s (%s %s) partition=%s rst=%s uptime=%.1fs\n"
+        "app: %s %s (%s %s) partition=%s rst=%s uptime=%.1fs crash=%s\n"
         "%s\n"
         "heap: internal free %u (lowest %u), largest %u; PSRAM free %u\n"
+        "stack_hwm: modem=%u net=%u audio=%u stats=%u maint=%u\n"
         "link: peer %s rssi %d dBm, sent %" PRIu32 " (failed %" PRIu32 "), rx %" PRIu32 ", lost %" PRIu32
         ", underruns %" PRIu32 ", rep %" PRIu32 ", drop %" PRIu32 ", buf %" PRIu32 " ms\n"
         "link sends: no_tx_buf %" PRIu32 ", other %" PRIu32 " (last %s), no_ack %" PRIu32 ", q_full %" PRIu32 "\n"
         "%s%s",
         app->project_name, app->version, app->date, app->time, run ? run->label : "?",
-        reset_reason_str(esp_reset_reason()), esp_timer_get_time() / 1e6, eng,
+        reset_reason_str(esp_reset_reason()), esp_timer_get_time() / 1e6, crash, eng,
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        hwm(g_h_modem), hwm(g_h_net), hwm(g_h_audio), hwm(g_h_stats), hwm(g_h_maint),
         ls.peer ? ls.peer_name : "-", ls.has_rssi ? ls.rssi_dbm : 0, ls.sent, ls.send_failed, ls.received,
         ls.lost, ls.underruns, ls.repeated, ls.dropped, ls.buffer_ms,
         nomem, other, last ? esp_err_to_name(last) : "-", noack, qfull,
@@ -387,11 +406,11 @@ void maint_task(void*) {
 }
 
 void stats_task(void*) {
+    static char eng[256], t[512];
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(STATS_S * 1000));
         const std::uint32_t n = g_steps.exchange(0), worst = g_worst_us.exchange(0), late = g_late.exchange(0);
         const std::uint64_t busy = g_busy_us.exchange(0);
-        char eng[256];
         std::snprintf(eng, sizeof eng,
                       "engine steps %" PRIu32 ", busy %.1f%%, longest call %.1f ms; audio ticks late %" PRIu32
                       ", RX overruns %" PRIu32 ", TX underruns %" PRIu32 ", ring peaks RX %" PRIu32 " TX %" PRIu32,
@@ -422,7 +441,7 @@ void stats_task(void*) {
         const sff::EngineProf wp = g_worst_prof;
         g_worst_step = 0;
         taskEXIT_CRITICAL(&g_prof_mux);
-        char t[512] = "";
+        t[0] = '\0';
         if (ws > 0) {
             int m = std::snprintf(t, sizeof t, "internal-preferring buffers served from PSRAM %u B; slowest step %.1f ms:",
                                   (unsigned)sff::alloc_live().in_missed, ws / CPU_HZ * 1e3);
@@ -449,16 +468,19 @@ void stats_task(void*) {
 }  // namespace
 
 // A task the station can't run without: stop with the reason rather than run silently without it.
-void start_task(TaskFunction_t fn, const char* name, std::uint32_t stack, UBaseType_t prio, BaseType_t core) {
-    if (xTaskCreatePinnedToCore(fn, name, stack, nullptr, prio, nullptr, core) != pdPASS) {
+TaskHandle_t start_task(TaskFunction_t fn, const char* name, std::uint32_t stack, UBaseType_t prio, BaseType_t core) {
+    TaskHandle_t h = nullptr;
+    if (xTaskCreatePinnedToCore(fn, name, stack, nullptr, prio, &h, core) != pdPASS) {
         ESP_LOGE(TAG, "task %s (%u B stack) not created: internal free %u, largest block %u", name, (unsigned)stack,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         abort();
     }
+    return h;
 }
 
 extern "C" void app_main() {
+    if (esp_reset_reason() == ESP_RST_POWERON) g_crash_magic = 0;
     ESP_LOGI(TAG, "start: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     // The big internal blocks first, before USB and Wi-Fi split internal RAM up: TX conditioning's FFT work buffer
     // (64 KB; taken later it fell to PSRAM and a 0.5 s chunk took 525-600 ms to condition, longer than it airs,
@@ -467,7 +489,7 @@ extern "C" void app_main() {
     sff::tx_reserve(TX_COND_SAMPLES);
     void* rings_mem = heap_caps_malloc(sizeof(solo::esp32::AudioRings), MALLOC_CAP_SPIRAM);
     g_rings = new (rings_mem) solo::esp32::AudioRings();
-    start_task(modem_task, "modem", 64 * 1024, 20, 1);
+    g_h_modem = start_task(modem_task, "modem", 64 * 1024, 20, 1);
     ESP_LOGI(TAG, "after TX reserve and the engine task: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     ESP_ERROR_CHECK(host_net_ncm_start(0));  // also the netif layer and the default event loop, which Wi-Fi needs
     ESP_LOGI(TAG, "after NCM: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -481,10 +503,10 @@ extern "C" void app_main() {
     link8k_configure(&g_link, true, LINK8K_BUFFER_DEFAULT_MS, true);
     ESP_LOGI(TAG, "after ESP-NOW: internal free %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     if (solo_led_start(SOLO_LED_DEFAULT_GPIO) != ESP_OK) ESP_LOGW(TAG, "status LED not started");
-    start_task(net_task, "host_net", 8 * 1024, 5, 0);
-    start_task(audio_task, "audio", 4 * 1024, 22, 0);
-    start_task(stats_task, "stats", 4 * 1024, 2, 0);
-    start_task(maint_task, "maint", 5 * 1024, 3, 0);
+    g_h_net = start_task(net_task, "host_net", 8 * 1024, 5, 0);
+    g_h_audio = start_task(audio_task, "audio", 4 * 1024, 22, 0);
+    g_h_stats = start_task(stats_task, "stats", 5 * 1024, 2, 0);
+    g_h_maint = start_task(maint_task, "maint", 5 * 1024, 3, 0);
     // USB-NCM, ESP-NOW, and maintenance TCP are up: confirm this OTA slot so rollback won't revert it.
     esp_ota_mark_app_valid_cancel_rollback();
 }
