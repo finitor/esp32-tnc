@@ -18,6 +18,7 @@
 
 #include "codes/codes.hpp"
 #include "cpm/cpm.hpp"
+#include <complex>
 #include "scfde/scfde.hpp"
 
 namespace sff {

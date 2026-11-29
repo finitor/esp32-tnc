@@ -155,7 +155,7 @@ T at(std::span<const T> v, std::size_t row, std::size_t rows, T dflt) {
     return v[row];
 }
 
-std::uint32_t mask_at(std::span<const std::uint32_t> m, std::size_t b, std::size_t rows) { return at(m, b, rows, 0u); }
+std::uint32_t mask_at(std::span<const std::uint32_t> m, std::size_t b, std::size_t rows) { return at(m, b, rows, std::uint32_t{0}); }
 int index_at(std::span<const int> i, std::size_t b, std::size_t rows) { return at(i, b, rows, static_cast<int>(b)); }
 
 int crc_bytes(const Spec& s) { return s.crc_bits / 8; }

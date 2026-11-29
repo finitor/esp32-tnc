@@ -1,20 +1,13 @@
 #include "dsp/dsp.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <numbers>
-#include <stdexcept>
-
-#include "dsp/fft.hpp"
 
 namespace solo::dsp {
 namespace {
 
 constexpr double PI = std::numbers::pi;
 
-// numpy's pairwise summation (loops_utils.h.src) over n contiguous
-// doubles. width 2 is its complex form: interleaved (re, im), n counting
-// doubles, which pairs its 8 accumulators differently.
 void pairwise(const double* a, std::size_t n, int width, double* out) {
     if (n < 8) {
         for (int w = 0; w < width; ++w) out[w] = -0.0;
@@ -28,12 +21,7 @@ void pairwise(const double* a, std::size_t n, int width, double* out) {
         std::size_t i = 8;
         for (; i < n - n % 8; i += 8)
             for (std::size_t j = 0; j < 8; ++j) r[j] += a[i + j];
-        if (width == 1) {
-            out[0] = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        } else {
-            out[0] = (r[0] + r[2]) + (r[4] + r[6]);
-            out[1] = (r[1] + r[3]) + (r[5] + r[7]);
-        }
+        out[0] = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
         for (; i < n; i += static_cast<std::size_t>(width))
             for (int w = 0; w < width; ++w) out[w] += a[i + static_cast<std::size_t>(w)];
         return;
@@ -46,54 +34,20 @@ void pairwise(const double* a, std::size_t n, int width, double* out) {
     for (int w = 0; w < width; ++w) out[w] = lo[w] + hi[w];
 }
 
-// numpy.sinc: sin(pi x)/(pi x), with x == 0 replaced by 1e-20.
 double sinc(double x) {
     const double y = PI * (x == 0.0 ? 1.0e-20 : x);
     return std::sin(y) / y;
 }
 
-}  // namespace
-
-double pairwise_sum(std::span<const double> a) {
-    double s;
-    pairwise(a.data(), a.size(), 1, &s);
-    return 0.0 + s;  // the reduction's initial value
-}
-
-cdouble pairwise_sum(std::span<const cdouble> a) {
-    double s[2];
-    pairwise(reinterpret_cast<const double*>(a.data()), 2 * a.size(), 2, s);
-    return {0.0 + s[0], 0.0 + s[1]};
-}
-
-double quantile(std::vector<double> v, double q) {
-    if (v.empty()) throw std::invalid_argument("quantile of an empty array");
-    const std::size_t n = v.size();
-    const double vi = static_cast<double>(n - 1) * q;
-    std::size_t prev = static_cast<std::size_t>(std::floor(vi)), next = prev + 1;
-    if (vi >= static_cast<double>(n - 1)) prev = next = n - 1;
-    const double gamma = vi - std::floor(vi);
-    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(prev), v.end());
-    const double a = v[prev];
-    const double b = next == prev ? a : *std::min_element(v.begin() + static_cast<std::ptrdiff_t>(prev) + 1, v.end());
-    const double diff = b - a;
-    return gamma >= 0.5 ? b - diff * (1 - gamma) : a + diff * gamma;
-}
-
-namespace {
-
-// scipy.signal.firwin for one band [left, right] (fractions of Nyquist),
-// Hamming window, scale=True at `scale_at` (0: DC, else the band centre).
 std::vector<double> firwin_band(int numtaps, double left, double right, double scale_at) {
     const double alpha = 0.5 * (numtaps - 1);
-    // Hamming, sym=True: 0.54 + (1 - 0.54) cos(linspace(-pi, pi, numtaps))
     const double step = (PI - -PI) / static_cast<double>(numtaps - 1);
     std::vector<double> h(static_cast<std::size_t>(numtaps)), m(h.size());
     for (int i = 0; i < numtaps; ++i) {
         const auto u = static_cast<std::size_t>(i);
         m[u] = static_cast<double>(i) - alpha;
         const double fac = i == numtaps - 1 ? PI : static_cast<double>(i) * step + -PI;
-        const double win = 0.54 + (1.0 - 0.54) * std::cos(fac);  // general_hamming: 1 - alpha, not 0.46
+        const double win = 0.54 + (1.0 - 0.54) * std::cos(fac);
         h[u] = (right * sinc(right * m[u]) - left * sinc(left * m[u])) * win;
     }
     std::vector<double> resp(h.size());
@@ -105,79 +59,19 @@ std::vector<double> firwin_band(int numtaps, double left, double right, double s
 
 }  // namespace
 
+double pairwise_sum(std::span<const double> a) {
+    double s;
+    pairwise(a.data(), a.size(), 1, &s);
+    return 0.0 + s;
+}
+
 std::vector<double> firwin_bandpass(int numtaps, double lo_hz, double hi_hz, double fs) {
     const double nyq = 0.5 * fs, left = lo_hz / nyq, right = hi_hz / nyq;
-    return firwin_band(numtaps, left, right, 0.5 * (left + right));  // unit gain at the passband centre
+    return firwin_band(numtaps, left, right, 0.5 * (left + right));
 }
 
 std::vector<double> firwin_lowpass(int numtaps, double cutoff_hz, double fs) {
-    return firwin_band(numtaps, 0.0, cutoff_hz / (0.5 * fs), 0.0);  // unit gain at DC
-}
-
-std::vector<cdouble> hilbert(std::span<const double> x) {
-    const std::size_t n = x.size();
-    if (n == 0) return {};
-    std::vector<cdouble> spectrum(n, cdouble{0.0, 0.0});
-    const pocketfft::shape_t shape{n};
-    const pocketfft::stride_t stride_r{static_cast<std::ptrdiff_t>(sizeof(double))};
-    const pocketfft::stride_t stride_c{static_cast<std::ptrdiff_t>(sizeof(cdouble))};
-    pocketfft::r2c(shape, stride_r, stride_c, pocketfft::shape_t{0}, true, x.data(), spectrum.data(), 1.0);
-    const std::size_t pos_end = n % 2 == 0 ? n / 2 : (n + 1) / 2;
-    for (std::size_t i = 1; i < pos_end; ++i) spectrum[i] *= 2.0;
-    return fft(spectrum, false);
-}
-
-std::vector<double> convolve_same(std::span<const double> a, std::span<const double> v) {
-    const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(a.size()), m = static_cast<std::ptrdiff_t>(v.size());
-    if (n < m) throw std::invalid_argument("convolve_same: len(a) < len(v)");
-    if (m == 0) return std::vector<double>(a.size(), 0.0);
-    const std::ptrdiff_t offset = (m - 1) / 2;
-    // Use real FFT convolution for long FIR filters (e.g. 129-tap bandpass in tx_condition):
-    // O(N log N) via pocketfft r2c/c2r instead of O(N * M) direct FMAs (~1e-14 accuracy).
-    if (m >= 48 && n >= 256) {
-        const std::size_t flen = pocketfft::detail::util::good_size_real(a.size() + v.size() - 1);
-        const std::size_t nc = flen / 2 + 1;
-        std::vector<double> pa(flen, 0.0), pv(flen, 0.0);
-        std::copy(a.begin(), a.end(), pa.begin());
-        std::copy(v.begin(), v.end(), pv.begin());
-        std::vector<cdouble> fa(nc), fv(nc);
-        const pocketfft::shape_t shape{flen};
-        const pocketfft::stride_t stride_r{static_cast<std::ptrdiff_t>(sizeof(double))};
-        const pocketfft::stride_t stride_c{static_cast<std::ptrdiff_t>(sizeof(cdouble))};
-        const pocketfft::shape_t axes{0};
-        pocketfft::r2c(shape, stride_r, stride_c, axes, true, pa.data(), fa.data(), 1.0);
-        pocketfft::r2c(shape, stride_r, stride_c, axes, true, pv.data(), fv.data(), 1.0);
-        for (std::size_t i = 0; i < nc; ++i) fa[i] *= fv[i];
-        pocketfft::c2r(shape, stride_c, stride_r, axes, false, fa.data(), pa.data(), 1.0 / static_cast<double>(flen));
-        return {pa.begin() + offset, pa.begin() + offset + n};
-    }
-    // out[i] = sum_t v[t] a[i + offset - t]. Tap-major, so the loop over
-    // outputs vectorizes without reassociating any one sum (numpy's order
-    // is BLAS ddot's, unknowable: tolerance-class either way)
-    std::vector<double> out(a.size(), 0.0);
-    for (std::ptrdiff_t t = 0; t < m; ++t) {
-        const std::ptrdiff_t shift = offset - t;  // out[i] reads a[i + shift]
-        const std::ptrdiff_t lo = std::max<std::ptrdiff_t>(0, -shift), hi = std::min(n, n - shift);
-        const double vt = v[static_cast<std::size_t>(t)];
-        const double* src = a.data() + shift;
-        for (std::ptrdiff_t i = lo; i < hi; ++i) out[static_cast<std::size_t>(i)] += vt * src[i];
-    }
-    return out;
-}
-
-std::size_t next_fast_len(std::size_t n) { return pocketfft::detail::util::good_size_cmplx(n); }
-
-std::vector<cdouble> fftconvolve_valid(std::span<const cdouble> a, std::span<const cdouble> v) {
-    if (a.size() < v.size() || v.empty()) throw std::invalid_argument("fftconvolve_valid: need len(a) >= len(v) > 0");
-    const std::size_t n = next_fast_len(a.size() + v.size() - 1);
-    std::vector<cdouble> pa(n), pv(n);
-    std::copy(a.begin(), a.end(), pa.begin());
-    std::copy(v.begin(), v.end(), pv.begin());
-    auto [fa, fv] = fft_pair(pa, pv, true);
-    for (std::size_t i = 0; i < n; ++i) fa[i] *= fv[i];
-    const std::vector<cdouble> conv = fft(fa, false);
-    const auto first = conv.begin() + static_cast<std::ptrdiff_t>(v.size() - 1);
-    return {first, first + static_cast<std::ptrdiff_t>(a.size() - v.size() + 1)};
+    return firwin_band(numtaps, 0.0, cutoff_hz / (0.5 * fs), 0.0);
 }
 
 }  // namespace solo::dsp

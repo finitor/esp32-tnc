@@ -31,7 +31,7 @@
 #include "esp_ota_ops.h"
 #include "esp_private/panic_internal.h"
 #include "esp_system.h"
-#include "xtensa/xtensa_context.h"
+#include "xtensa_context.h"
 #include "esp_rom_sys.h"
 #include "esp_rom_uart.h"
 #include "soc/rtc_cntl_reg.h"
