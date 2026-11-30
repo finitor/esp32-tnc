@@ -163,7 +163,7 @@ std::int64_t hdr_span(const Grid& g, int copies) {
 }
 
 std::optional<std::array<double, 4>> coh_lock(const Grid& g) {
-    static const bool on = env_on("DATA2G_CPM_COH_LOCK");
+    static const bool on = env_on("SOLO_CPM_COH_LOCK");
     if (!on) return std::nullopt;
     const double m1 = tables::CPM.hdr_margin1, m2 = tables::CPM.hdr_margin2;
     if (g.name == "c16r25") return std::array{34.0, 38.0, m1, m2};

@@ -185,7 +185,7 @@ float numpy_sum(const float* a, int d, int n, bool pairwise) {
 }
 
 // Single-precision -log(tanh(clip(x, 1e-7, 30) / 2)).
-DATA2G_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
+SOLO_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
     constexpr float LOG2E = 1.442695041f, LN2_HI_F = 0.693145752f, LN2_LO_F = 1.42860677e-6f, SHIFT_F = 12582912.0f;
     constexpr float LN2_F = 0.693147182f;
     for (std::size_t i = 0; i < n; ++i) {
@@ -218,7 +218,7 @@ DATA2G_SIMD_CLONES void phi_all_fast(float* __restrict v, std::size_t n) {
 }
 
 // Variable-to-check messages: m = tot[var[e]] - c2v[e], as sign and size.
-DATA2G_SIMD_CLONES void v2c(const float* __restrict t, const float* __restrict c, const int* __restrict var,
+SOLO_SIMD_CLONES void v2c(const float* __restrict t, const float* __restrict c, const int* __restrict var,
                            std::size_t n, std::uint8_t* __restrict neg, float* __restrict mag) {
     for (std::size_t e = 0; e < n; ++e) {
         const float m = t[var[e]] - c[e];

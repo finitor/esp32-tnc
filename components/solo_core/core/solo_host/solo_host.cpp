@@ -210,14 +210,14 @@ void SoloHost::command(std::string_view line, std::string_view /*peer*/) {
         clean_dropped_ = 0;
         backend.abort();
         up_ = false;
-        out_cmd.emplace_back(data2g ? "DISCONNECTED ABORT" : "DISCONNECTED");
+        out_cmd.emplace_back(solo ? "DISCONNECTED ABORT" : "DISCONNECTED");
         if (listening) backend.listen(true);
     } else if (auto c = bw_cap(cmd)) {
         cap = *c;
     } else if (cmd == "CHAT" && (a0 == "ON" || a0 == "OFF")) {
         backend.set_chat(a0 == "ON");
     } else if (cmd == "DATA2G" && (a0 == "ON" || a0 == "OFF")) {
-        data2g = (a0 == "ON");
+        solo = (a0 == "ON");
     } else if (cmd == "RETRIES" && args.empty()) {
         out_cmd.push_back("RETRIES " + std::to_string(retries_.value_or(CONNECT_TRIES - 1)));
         return;
@@ -229,27 +229,27 @@ void SoloHost::command(std::string_view line, std::string_view /*peer*/) {
              std::all_of(a.begin(), a.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }) &&
              d.size() <= 2 && std::stoi(d) <= MAX_RETRIES;
         if (ok) retries_ = std::stoi(d);
-    } else if (cmd == "TIMEOUT" && data2g && args.empty()) {
+    } else if (cmd == "TIMEOUT" && solo && args.empty()) {
         char buf[64];
         std::snprintf(buf, sizeof buf, "TIMEOUT %.1f", backend.idle_close_s());
         out_cmd.emplace_back(buf);
         return;
-    } else if (cmd == "TIMEOUT" && data2g && args.size() == 1) {
+    } else if (cmd == "TIMEOUT" && solo && args.size() == 1) {
         const double v = parse_double(args[0]);
         ok = (v > 0.0) && std::isfinite(v);
         if (ok) backend.set_idle_close(v);
-    } else if (cmd == "TXPOWER" && data2g && args.empty()) {
+    } else if (cmd == "TXPOWER" && solo && args.empty()) {
         // The output level in dB, which the station applies to its transmitter (as host::Host)
         char buf[64];
         std::snprintf(buf, sizeof buf, "TXPOWER %.1f", output_volume);
         out_cmd.emplace_back(buf);
         return;
-    } else if (cmd == "TXPOWER" && data2g && args.size() == 1) {
+    } else if (cmd == "TXPOWER" && solo && args.size() == 1) {
         const double v = parse_double(args[0]);
         ok = v >= VOLUME_MIN_DB && v <= VOLUME_MAX_DB;
         if (ok) output_volume = v;
     } else if (cmd == "CLEANTXBUFFER" &&
-               (args.empty() || (data2g && args.size() == 1 && args[0].size() <= 18 &&
+               (args.empty() || (solo && args.size() == 1 && args[0].size() <= 18 &&
                                  std::all_of(args[0].begin(), args[0].end(), [](char c) { return c >= '0' && c <= '9'; })))) {
         if (backend.buffered_bytes() == 0) {
             out_cmd.emplace_back("CLEANTXBUFFER BUFFEREMPTY");
@@ -270,7 +270,7 @@ void SoloHost::command(std::string_view line, std::string_view /*peer*/) {
                 if (!limbo_ && hlt > hlf) {
                     limbo_ = Limbo{hlf, hlt, r->kept_from, r->kept_to};
                 }
-                if (!data2g) {
+                if (!solo) {
                     out_cmd.emplace_back("CLEANTXBUFFER OK");
                 } else {
                     const std::int64_t lf = limbo_ ? limbo_->f : hlf;
@@ -283,7 +283,7 @@ void SoloHost::command(std::string_view line, std::string_view /*peer*/) {
             buffer_.reset();
         }
         return;
-    } else if (cmd == "CWID" && !data2g) {
+    } else if (cmd == "CWID" && !solo) {
         // Ignored in plain VARA mode, matching host::Host
     } else if (cmd == "BCAST" && bcast) {
         out_cmd.push_back(bcast->command(args, mode_names(cap)).value_or("WRONG"));
@@ -293,7 +293,7 @@ void SoloHost::command(std::string_view line, std::string_view /*peer*/) {
     } else if (ignored(cmd)) {
         // Ignored VARA compatibility commands -> OK
     } else if (cmd == "VERSION") {
-        out_cmd.push_back("VERSION Solo " DATA2G_VERSION);  // Solo, not host::VERSION's "Data2G"; Ragtime reads no version text
+        out_cmd.push_back("VERSION Solo");  // Ragtime reads no version text
         return;
     } else if (const auto snr = backend.session_snr(); cmd == "SN" && snr) {
         char buf[64];
@@ -333,7 +333,7 @@ void SoloHost::client_gone() {
         backend.abort();
     }
     listening = false;
-    data2g = false;
+    solo = false;
     retries_.reset();
     backend.set_idle_close(std::nullopt);
     const auto now_s = backend.state();
@@ -346,7 +346,7 @@ void SoloHost::finish_limbo() {
     if (!limbo_) return;
     const auto l = *limbo_;
     limbo_.reset();
-    if (!data2g) return;
+    if (!solo) return;
     const std::int64_t acked = std::clamp<std::int64_t>(backend.tx_bytes() - l.eng_f, 0, l.t - l.f);
     const std::int64_t split = l.f + acked;
     out_cmd.push_back("CLEANTXBUFFER SETTLED " + std::to_string(l.f) + " " +
@@ -354,7 +354,7 @@ void SoloHost::finish_limbo() {
 }
 
 void SoloHost::data_in(arq::ByteView data) {
-    if (data2g && !up_) {
+    if (solo && !up_) {
         // DATA2G ON: drop pre-CONNECTED bytes so offsets start at CONNECTED
     } else {
         backend.write(data);
@@ -371,7 +371,7 @@ void SoloHost::after_step(bool ptt) {
 
     // Emit CLEANTXBUFFER SETTLED before any DISCONNECTED event in the same step (matching host::Host).
     if (limbo_ && backend.tx_bytes() >= limbo_->eng_t) {
-        if (data2g) {
+        if (solo) {
             out_cmd.push_back("CLEANTXBUFFER SETTLED " + std::to_string(limbo_->f) + " " +
                               std::to_string(limbo_->t) + " " + std::to_string(limbo_->t));
         }
@@ -393,7 +393,7 @@ void SoloHost::after_step(bool ptt) {
             finish_limbo();
             clean_dropped_ = 0;
             up_ = false;
-            out_cmd.push_back(data2g ? ev : "DISCONNECTED");
+            out_cmd.push_back(solo ? ev : "DISCONNECTED");
         }
     }
 

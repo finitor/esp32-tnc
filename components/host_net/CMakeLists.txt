@@ -5,5 +5,4 @@ idf_component_register(
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++20>
-    "-DDATA2G_VERSION=\"0.5.3\""
 )

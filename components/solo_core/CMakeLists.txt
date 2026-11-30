@@ -21,5 +21,4 @@ idf_component_register(
 target_compile_options(${COMPONENT_LIB} PRIVATE
     -std=gnu++20 -fno-fast-math -ffp-contract=off
     -Wno-unused-variable -Wno-maybe-uninitialized -Wno-error=maybe-uninitialized
-    "-DDATA2G_VERSION=\"0.5.3\""
 )

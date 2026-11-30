@@ -24,7 +24,6 @@ inline constexpr double VOLUME_MAX_DB = 0.0;
 inline constexpr double DIAL_TIMEOUT_S = 1.0;
 inline constexpr int CONNECT_TRIES = 6;
 inline constexpr int MAX_RETRIES = 20;
-inline constexpr const char* VERSION = "Data2G " DATA2G_VERSION;
 
 std::optional<int> bw_cap(std::string_view cmd);
 bool ignored(std::string_view cmd);
@@ -101,7 +100,7 @@ public:
 
     SessionBackend& backend;
     bool listening = false;
-    bool data2g = false;
+    bool solo = false;
     bool announce_ptt = true;  // SoloModem sets false (Transmitter announces PTT)
     int cap = 2;
     double output_volume = 0.0;
