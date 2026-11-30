@@ -196,10 +196,7 @@ clang -O2 -Wall -Wextra tools/solo_monitor.c -framework AudioToolbox -o tools/so
 ## FAQ
 
 **Q. Can I ditch the soft modem I’m currently running on my Mac/PC/phone for this?**  
-A. Probably not, unless you have a lot of time on your hands. The modes are capped at 500Hz in a code header to keep from saturating the wee ESP32 core which has approximately 1/900 the throughput of a MacBook M1 core.
-
-**Q. I’ll bet it at least punches through noise and fading, right?**  
-A. SC-FDE seems to have some theoretical advantages in this regard over legacy modes like OFDM, but the modem has not been systematically profiled in mixed disturbed condition simulations, or ever to the author’s knowledge connected to a HF radio. This implementation was optimized for footprint and compute tractability on ESP32-class MCUs, not for real-world radio performance.
+A. Probably not, unless you have a lot of time on your hands. The modes are capped at 500 Hz in main.cpp (ENGINE_CAP) to keep from saturating the wee ESP32 core. For scale, on the PSRAM-bound access patterns this modem lives on, the S3 measured about 700x slower than a MacBook M1 core (see the note in cpmfind.cpp, 2026-11-28).
 
 **Q. Should I buy the exact board hardware you document here?**  
 A. No! Off-brand ESP32 boards have notoriously bad quality control and you might have to go through several units before you find one that deals with its memory and processor being stretched to the limits for long periods by this modem. The author has had good experiences with Espressif and Waveshare boards but ymmv.
