@@ -15,10 +15,9 @@ idf_component_register(
          "${CORE}/wire/wire.cpp" "${CORE}/arq/link.cpp" "${CORE}/solo_host/solo_host.cpp"
          "${CORE}/solo_host/broadcast.cpp" "${CORE}/tnc/tnc.cpp"
     INCLUDE_DIRS "stub" "${PROTO}" "${CORE}"
-    REQUIRES driver esp_timer
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
-    -std=gnu++20 -fno-fast-math -ffp-contract=off
+    -std=gnu++20 -ffp-contract=off
     -Wno-unused-variable -Wno-maybe-uninitialized -Wno-error=maybe-uninitialized
 )
