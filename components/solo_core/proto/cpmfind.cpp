@@ -1,5 +1,6 @@
 // The CPM data lock search in float32; see cpmfind.hpp. Transcribed from native/core/cpm/cpm.cpp (detect, find,
 // late_lock, read_header, lock_header, coh_read_header, coh_run_llr_onehot, tone_llr, word_rows, make_lock) at b1a25ab.
+#include <mutex>
 #include "cpmfind.hpp"
 
 #include "ext_alloc.hpp"
@@ -43,9 +44,12 @@ struct WordRowsF {
 };
 
 const WordRowsF& word_rows_f(const cpm::Grid& g) {
-    static std::vector<std::pair<std::string, WordRowsF>> cache;
-    for (const auto& [name, w] : cache)
-        if (name == g.name) return w;
+    // Filled on first use from either core (the offload worker runs search stages): look up and insert under a lock;
+    // a std::map's entries stay where they are, so the reference returned stays good.
+    static std::mutex mu;
+    static std::map<std::string, WordRowsF, std::less<>> cache;
+    std::lock_guard lk(mu);
+    if (const auto it = cache.find(g.name); it != cache.end()) return it->second;
     WordRowsF w{std::vector<std::vector<std::vector<int>>>(static_cast<std::size_t>(tb::CPM.hdr_copies)),
                 std::vector<int>(static_cast<std::size_t>(tb::CPM.hdr_copies), 0)};
     for (const auto& s : tb::CPM_SPECS) {
@@ -61,8 +65,7 @@ const WordRowsF& word_rows_f(const cpm::Grid& g) {
                 }
             }
     }
-    cache.emplace_back(std::string(g.name), std::move(w));
-    return cache.back().second;
+    return cache.emplace(std::string(g.name), std::move(w)).first->second;
 }
 
 // cpm::tone_llr in float (its log-sums in double)
@@ -258,7 +261,11 @@ struct HeaderCand {
 namespace {
 // The header words a grid's reads score, in read_header's order: spec, then dup, then the data CW count.
 const std::vector<HeaderCand>& header_cands(const cpm::Grid& g) {
+    // Filled on first use from either core (the offload worker runs search stages): look up and insert under a lock;
+    // a std::map's entries stay where they are, so the reference returned stays good.
+    static std::mutex mu;
     static std::map<const cpm::Grid*, std::vector<HeaderCand>> cache;
+    std::lock_guard lk(mu);
     auto it = cache.find(&g);
     if (it != cache.end()) return it->second;
     std::vector<HeaderCand> v;
@@ -380,7 +387,11 @@ struct FrontSync {
     bool consecutive = false;  // rows 0, 1, 2, ... (both grids): the fine stage takes them in one energies_f call
 };
 const FrontSync& front_sync(const cpm::Grid& g) {
+    // Filled on first use from either core (the offload worker runs search stages): look up and insert under a lock;
+    // a std::map's entries stay where they are, so the reference returned stays good.
+    static std::mutex mu;
     static std::map<const cpm::Grid*, FrontSync> cache;
+    std::lock_guard lk(mu);
     auto it = cache.find(&g);
     if (it != cache.end()) return it->second;
     const auto L = cpm::layout(g, cpm::stream_symbols(g, 0, false));
@@ -411,7 +422,9 @@ void detect_coarse_phase(const cpm::Grid& g, const c1f::Tracker& tr, std::int64_
     const int nb = g.m + 2 * extra, ndk = 2 * extra + 1;
     const std::int64_t A = x0 + a, B = x0 + b;  // absolute
     constexpr std::int64_t JB = 16;  // positions a block: the buffer is (JB + span - 1) rows, about 10 KB
-    static sff::int_vector<float> run;  // single-threaded prototype
+    // single-threaded scratch: the detect stage reads the tracker, so it only ever runs on the engine's core
+    // (FindF::uses_tracker keeps it off the offload worker)
+    static sff::int_vector<float> run;
     static std::vector<char> held_sym;
     const int W = 4 * tr.nb();
     auto& res = acc.res;

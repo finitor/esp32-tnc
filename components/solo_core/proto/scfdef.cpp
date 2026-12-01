@@ -1199,8 +1199,9 @@ struct StreamDetectorF::Impl {
                 job.ldpc_job = 0;
                 fin = true;
             } else if (offload_worker() && knobs().scfde_offload.load(std::memory_order_relaxed) && !job.ldpc->done()) {
-                std::shared_ptr<LdpcPaced> d = job.ldpc;
-                if ((job.ldpc_job = offload_worker()->try_start([d] { return d->step(64); }))) return true;
+                if ((job.ldpc_job = offload_worker()->try_start(
+                         [](void* d) { return static_cast<LdpcPaced*>(d)->step(64); }, job.ldpc.get(), job.ldpc)))
+                    return true;
             }
             if (!fin) {
                 const auto t0 = now_ticks();

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <new>
@@ -17,10 +18,16 @@
 
 namespace sff {
 
-// Live bytes each allocator holds (a census for the benches; single-threaded, as the prototypes).
+// Live bytes each allocator holds (a census for the benches and the board's stats line).
 struct AllocLive {
-    std::size_t ext = 0, ext_peak = 0, in = 0, in_peak = 0;
-    std::size_t ext_missed = 0, in_missed = 0;  // bytes the preferred memory couldn't take (served from any memory)
+    // Atomic: the engine's core and the offload worker (core 0) both allocate. Relaxed: a census, not a sync point.
+    std::atomic<std::size_t> ext{0}, ext_peak{0}, in{0}, in_peak{0};
+    std::atomic<std::size_t> ext_missed{0}, in_missed{0};  // bytes the preferred memory couldn't take (served from any memory)
+    static void add(std::atomic<std::size_t>& live, std::atomic<std::size_t>& peak, std::size_t bytes) {
+        const std::size_t now = live.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        std::size_t p = peak.load(std::memory_order_relaxed);
+        while (now > p && !peak.compare_exchange_weak(p, now, std::memory_order_relaxed)) {}
+    }
 };
 inline AllocLive& alloc_live() {
     static AllocLive a;
@@ -50,7 +57,7 @@ struct ExtAlloc {
             throw std::bad_alloc();
         }
         auto& a = alloc_live();
-        a.ext += bytes, a.ext_peak = std::max(a.ext_peak, a.ext);
+        AllocLive::add(a.ext, a.ext_peak, bytes);
         return static_cast<T*>(p);
     }
     void deallocate(T* p, std::size_t n) {  // ESP-IDF's free() takes heap_caps_malloc memory too
@@ -95,7 +102,7 @@ struct IntAlloc {
             throw std::bad_alloc();
         }
         auto& a = alloc_live();
-        a.in += bytes, a.in_peak = std::max(a.in_peak, a.in);
+        AllocLive::add(a.in, a.in_peak, bytes);
         return static_cast<T*>(p);
     }
     void deallocate(T* p, std::size_t n) {

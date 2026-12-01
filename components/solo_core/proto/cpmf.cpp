@@ -1,4 +1,5 @@
 // Float32 CPM receive primitives; see cpmf.hpp. Transcribed from native/core/cpm/cpm.cpp (energies, bins) at b1a25ab.
+#include <mutex>
 #include "cpmf.hpp"
 
 #include "fastmath.hpp"
@@ -97,7 +98,11 @@ struct RowDft {
 };
 
 const RowDft& row_dft(int T, int nb) {
+    // Filled on first use from either core (the offload worker runs search stages): look up and insert under a lock;
+    // a std::map's entries stay where they are, so the reference returned stays good.
+    static std::mutex mu;
     static std::map<std::pair<int, int>, RowDft> cache;
+    std::lock_guard lk(mu);
     auto it = cache.find({T, nb});
     if (it == cache.end()) it = cache.emplace(std::make_pair(T, nb), RowDft(T, nb)).first;
     return it->second;

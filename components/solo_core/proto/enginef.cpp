@@ -664,6 +664,8 @@ struct CpmState {
     std::optional<c1f::ReceiveScan> conn_scan;               // a CONNECT scan in progress (paced)
     std::optional<connect::ReceiveResult> conn_result;      // a decoded CONNECT, for the next search call
     std::optional<FindF> find;  // a CPM search (or, find_late, a waiting candidate's late lock) in progress (paced)
+    std::uint32_t find_job = 0;     // the OffloadWorker's job running find's step for this tick (0: none)
+    std::span<const float> find_x;  // the receive buffer that step reads (trims wait while a find exists)
     bool find_late = false;
     std::optional<cpm::Lock> lock;
     std::unique_ptr<LockRx> stream;  // a confirmed lock's receive on the port (was cpm::Stream)
@@ -1127,7 +1129,7 @@ public:
             MAX_RX + static_cast<std::size_t>(std::clamp<int>(knobs().rx_trim_slack.load(std::memory_order_relaxed), 80,
                                                               static_cast<int>(RX_TRIM_SLACK)));
         constexpr std::size_t RX_HOLD_MAX = 5 * config::FS;  // a tier-1 search may hold a trim this long, then drops
-        if (rx_f_.size() > TRIM_AT + RX_HOLD_MAX) t1_jobs_.clear();
+        if (rx_f_.size() > TRIM_AT + RX_HOLD_MAX) stop_rx_offloads(), t1_jobs_.clear();
         // Every job that holds the buffer, a lock's stream included, goes past RX_HOLD_LIMIT: the buffer's growth is
         // bounded (its capacity is reserved for this at construction, so it never reallocates).
         if (rx_f_.size() > TRIM_AT + RX_HOLD_LIMIT) {
@@ -1796,9 +1798,26 @@ private:
         EScope es(EngineProf::cpm_find);
         step_cpm_finds_impl();
     }
+    static bool find_slice(void* state) {
+        auto& cs = *static_cast<CpmState*>(state);
+        cs.find->step(cs.find_x);
+        return true;
+    }
     void step_cpm_finds_impl() {
         for (auto& [gname, cs] : cpm_) {
-            if (!cs.find || !cs.find->step(rx_f_)) continue;
+            if (!cs.find) continue;
+            if (cs.find_job) {  // last tick's step on the OffloadWorker
+                if (!offload_worker()->done(cs.find_job)) continue;
+                cs.find_job = 0;
+                if (!cs.find->done()) continue;
+            } else if (offload_worker() && knobs().find_offload.load(std::memory_order_relaxed) &&
+                       !cs.find->uses_tracker()) {
+                cs.find_x = std::span<const float>(rx_f_.data(), rx_f_.size());
+                if ((cs.find_job = offload_worker()->try_start(&SoloStation::find_slice, &cs))) continue;
+                if (!cs.find->step(rx_f_)) continue;
+            } else if (!cs.find->step(rx_f_)) {
+                continue;
+            }
             const auto res = cs.find->result();
             cs.find.reset();
             if (cs.find_late) {
@@ -1832,6 +1851,7 @@ private:
 
     // The buffer was cut under them: scans in progress go (their positions no longer hold), decoded results stay.
     void drop_rx_jobs() {
+        stop_rx_offloads();
         for (auto& [gname, cs] : cpm_) cs.conn_scan.reset(), cs.find.reset();
         t1_jobs_.clear();
     }
@@ -1857,6 +1877,8 @@ private:
         bool done = false;
         std::optional<tier1::MultiKeyResult> res;
         double done_t = 0.0;
+        std::uint32_t wid = 0;     // the OffloadWorker's job running this tick's units (0: none); hands off until done
+        std::span<const float> x;  // the receive buffer those units read (no trim while a job is offloaded)
     };
     std::map<T1Site, T1Job> t1_jobs_;
     // How far each site's last finished search reached (absolute), for its keys and CFOs: the next search with the
@@ -1881,12 +1903,11 @@ private:
     }      // the last t1_paced call this step left a search running
     std::int64_t t1_done_hi_ = 0;  // the hi of the search the last t1_paced call answered from
 
-    // Runs up to `units` units of a job; true once it's done.
-    bool run_t1_job(T1Job& j, int units) {
-        EScope es(EngineProf::tier1);
+    // Runs up to `units` units of a job over x; true once it's done. Touches only the job (the OffloadWorker runs it).
+    static bool t1_units(T1Job& j, std::span<const float> x, int units) {
         while (units > 0 && !j.done) {
             const int before = units;
-            if (j.scan->step(rx_f_, 1)) {
+            if (j.scan->step(x, 1)) {
                 if (const auto r = j.scan->result()) {
                     j.res = to_multi(*r), j.done = true;
                 } else if (++j.ci < j.cfos.size()) {
@@ -1894,19 +1915,52 @@ private:
                 } else {
                     j.done = true;
                 }
-                if (j.done) j.done_t = now_;
             }
             units = before - 1;
         }
         return j.done;
     }
+    static bool t1_slice(void* job) {
+        auto& j = *static_cast<T1Job*>(job);
+        t1_units(j, j.x, T1_UNITS);
+        return true;
+    }
+    // Runs up to `units` units of a job here; true once it's done.
+    bool run_t1_job(T1Job& j, int units) {
+        EScope es(EngineProf::tier1);
+        if (t1_units(j, rx_f_, units)) j.done_t = now_;
+        return j.done;
+    }
+    // Every offloaded tier-1 step and CPM search step stopped (before their jobs or the buffer they read go).
+    void stop_rx_offloads() {
+        if (!offload_worker()) return;
+        for (auto& [site, j] : t1_jobs_)
+            if (j.wid) offload_worker()->cancel_wait(j.wid), j.wid = 0;
+        for (auto& [gname, cs] : cpm_)
+            if (cs.find_job) offload_worker()->cancel_wait(cs.find_job), cs.find_job = 0;
+    }
 
     void step_t1_jobs() {
         for (auto it = t1_jobs_.begin(); it != t1_jobs_.end();) {
             auto& j = it->second;
+            if (j.wid) {  // last tick's units on the OffloadWorker
+                if (!offload_worker()->done(j.wid)) {
+                    ++it;
+                    continue;
+                }
+                j.wid = 0;
+                if (j.done) j.done_t = now_, note_t1_covered(it->first, j);
+            }
             if (j.origin != rx_origin_ && !(j.done && !j.res)) {  // the buffer moved under it (trims wait; a guard)
                 it = t1_jobs_.erase(it);
                 continue;
+            }
+            if (!j.done && offload_worker() && knobs().t1_offload.load(std::memory_order_relaxed)) {
+                j.x = std::span<const float>(rx_f_.data(), rx_f_.size());
+                if ((j.wid = offload_worker()->try_start(&SoloStation::t1_slice, &j))) {
+                    ++it;
+                    continue;
+                }
             }
             if (!j.done && run_t1_job(j, T1_UNITS)) note_t1_covered(it->first, j);
             if (j.done && now_ - j.done_t > T1_KEEP_S) {
@@ -1927,7 +1981,7 @@ private:
         if (keys.empty() || cfos.empty()) return std::nullopt;
         if (auto it = t1_jobs_.find(site); it != t1_jobs_.end()) {
             auto& j = it->second;
-            if (!j.done) {
+            if (j.wid || !j.done) {  // running (an offloaded job's fields are the worker's until it's collected)
                 t1_pending_ = true;
                 return std::nullopt;
             }
@@ -1972,7 +2026,7 @@ private:
         for (const auto& [gname, cs] : cpm_)
             if (cs.conn_scan || cs.find || cs.stream) return true;
         for (const auto& [site, j] : t1_jobs_)
-            if (!j.done || j.res) return true;  // a miss holds no positions
+            if (j.wid || !j.done || j.res) return true;  // a miss holds no positions; an offloaded step reads them
         return false;
     }
 
@@ -2070,6 +2124,8 @@ private:
             } else {
                 cs.track->reset();
             }
+            if (cs.find_job && offload_worker()) offload_worker()->cancel_wait(cs.find_job);
+            cs.find_job = 0;
             cs.conn_scan.reset();
             cs.conn_result.reset();
             cs.find.reset();
@@ -2111,6 +2167,7 @@ private:
     }
 
     void clear_rx() {
+        stop_rx_offloads();  // before the buffer they read empties
         rx_f_.clear();
         drop_rx_jobs();
         rx_origin_ = rx_total_samps_;
@@ -3389,10 +3446,9 @@ private:
             const auto& sv = d.r.soft[static_cast<std::size_t>(d.r.n_ctl_slots + j)];
             d.gf.p = std::make_unique<GfPaced>(gf_graph(c_dat));
             d.gf.p->start(sv, d.for_bcast ? BCAST_CRC_MASK : 0U, j + 1);
-            if (offload_worker() && knobs().gf_offload.load(std::memory_order_relaxed)) {
-                GfPaced* g = d.gf.p.get();
-                d.gf.id = offload_worker()->try_start([g] { return g->step(GF_EDGES); });
-            }
+            if (offload_worker() && knobs().gf_offload.load(std::memory_order_relaxed))
+                d.gf.id = offload_worker()->try_start([](void* g) { return static_cast<GfPaced*>(g)->step(GF_EDGES); },
+                                                      d.gf.p.get());
         }
         if (d.gf.id) {
             if (!offload_worker()->done(d.gf.id)) return false;

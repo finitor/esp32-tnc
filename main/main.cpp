@@ -8,7 +8,6 @@
 // The console is UART0 (the COM jack); every STATS_S it prints the heap and the modem loop's timing.
 #include <atomic>
 #include <exception>
-#include <functional>
 #include <new>
 #include <cinttypes>
 #include <cstdint>
@@ -77,6 +76,7 @@ solo::esp32::HostBridge g_bridge;
 solo::esp32::RadioState g_radio;
 link8k_t g_link;
 solo::esp32::AudioRings* g_rings = nullptr;  // in PSRAM (about 41 KB)
+TaskHandle_t g_h_offload = nullptr;
 TaskHandle_t g_h_modem = nullptr, g_h_net = nullptr, g_h_audio = nullptr, g_h_stats = nullptr, g_h_maint = nullptr;
 
 constexpr std::uint32_t CRASH_MAGIC = 0xC0DEF00Du;
@@ -226,9 +226,10 @@ struct ProfEngine {
     }
 };
 
-// The decode offload worker (sff::OffloadWorker): a priority-1 task on core 0, which is mostly idle, so a CPM GF(M)
-// or SC-FDE LDPC codeword decode no longer costs the engine's core a slice of work every step. Every other core-0 task
-// (the audio tick, the network, the maintenance port, the stats) preempts it. One job at a time.
+// The offload worker (sff::OffloadWorker): a priority-1 task on core 0, which is mostly idle, running the engine's
+// decodes (to their end) and its paced searches' per-tick steps, a call each in turn, so a long decode doesn't hold up
+// a search step. Every other core-0 task (the audio tick, the network, the maintenance port, the stats) preempts it.
+// Only the engine's core starts or cancels jobs.
 class CoreOffloadWorker final : public sff::OffloadWorker {
 public:
     // app_main starts run() as its task (start_task passes no argument, so run() finds the worker through self_)
@@ -236,47 +237,62 @@ public:
     static void run(void*);
     static CoreOffloadWorker* self_;
 
-    std::uint32_t try_start(std::function<bool()> slice) override {
-        std::uint32_t idle = 0;
-        if (!busy_id_.compare_exchange_strong(idle, UINT32_MAX, std::memory_order_acq_rel)) {  // claim, or busy
-            refused.fetch_add(1, std::memory_order_relaxed);
-            return 0;
+    std::uint32_t try_start(bool (*slice)(void*), void* ctx, std::shared_ptr<void> keep) override {
+        for (std::uint32_t i = 0; i < SLOTS; ++i) {
+            Slot& sl = slots_[i];
+            std::uint32_t idle = 0;
+            if (!sl.id.compare_exchange_strong(idle, FILLING, std::memory_order_acq_rel)) continue;
+            seq_ = (seq_ % 0x0FFFFFFFu) + 1;
+            const std::uint32_t id = (seq_ << 3) | i;  // the slot in the low bits: done/cancel look nowhere else
+            sl.fn = slice, sl.ctx = ctx, sl.keep = std::move(keep);
+            sl.cancel.store(false, std::memory_order_relaxed);
+            sl.id.store(id, std::memory_order_release);
+            xTaskNotifyGive(task_);
+            return id;
         }
-        const std::uint32_t id = next_id_ = (next_id_ % 0x7FFFFFFFu) + 1;
-        slice_ = std::move(slice);
-        cancel_.store(false, std::memory_order_relaxed);
-        busy_id_.store(id, std::memory_order_release);
-        xTaskNotifyGive(task_);
-        return id;
+        refused.fetch_add(1, std::memory_order_relaxed);
+        return 0;
     }
-    bool done(std::uint32_t id) override { return busy_id_.load(std::memory_order_acquire) != id; }
+    bool done(std::uint32_t id) override { return slots_[id & 7].id.load(std::memory_order_acquire) != id; }
     void cancel_wait(std::uint32_t id) override {
-        if (busy_id_.load(std::memory_order_acquire) != id) return;
-        cancel_.store(true, std::memory_order_release);
-        while (busy_id_.load(std::memory_order_acquire) == id) vTaskDelay(1);
+        Slot& sl = slots_[id & 7];
+        if (sl.id.load(std::memory_order_acquire) != id) return;
+        sl.cancel.store(true, std::memory_order_release);
+        while (sl.id.load(std::memory_order_acquire) == id) vTaskDelay(1);
     }
     std::atomic<std::uint32_t> jobs{0}, refused{0};
     std::atomic<std::uint64_t> busy_us{0};
 
 private:
+    static constexpr std::uint32_t SLOTS = 8, FILLING = 0xFFFFFFFFu;
+    struct Slot {
+        std::atomic<std::uint32_t> id{0};  // the job's id; 0 free; FILLING while try_start fills it
+        bool (*fn)(void*) = nullptr;
+        void* ctx = nullptr;
+        std::shared_ptr<void> keep;
+        std::atomic<bool> cancel{false};
+    };
     void loop() {
         for (;;) {
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-            const std::uint32_t id = busy_id_.load(std::memory_order_acquire);
-            if (id == 0 || id == UINT32_MAX) continue;
-            const std::int64_t t0 = esp_timer_get_time();
-            while (!cancel_.load(std::memory_order_acquire) && !slice_()) {}
-            slice_ = nullptr;  // let go of what the job holds (a pooled decoder's reference) before reporting done
-            busy_us.fetch_add(static_cast<std::uint64_t>(esp_timer_get_time() - t0), std::memory_order_relaxed);
-            jobs.fetch_add(1, std::memory_order_relaxed);
-            busy_id_.store(0, std::memory_order_release);
+            bool any = false;
+            for (Slot& sl : slots_) {
+                const std::uint32_t id = sl.id.load(std::memory_order_acquire);
+                if (id == 0 || id == FILLING) continue;
+                any = true;
+                const std::int64_t t0 = esp_timer_get_time();
+                const bool fin = sl.cancel.load(std::memory_order_acquire) || sl.fn(sl.ctx);
+                busy_us.fetch_add(static_cast<std::uint64_t>(esp_timer_get_time() - t0), std::memory_order_relaxed);
+                if (!fin) continue;
+                sl.keep.reset();  // let go of what the job held (a pooled decoder) before the slot reads as done
+                jobs.fetch_add(1, std::memory_order_relaxed);
+                sl.id.store(0, std::memory_order_release);
+            }
+            if (!any) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         }
     }
     TaskHandle_t task_ = nullptr;
-    std::function<bool()> slice_;
-    std::uint32_t next_id_ = 0;                // the engine's core only (try_start)
-    std::atomic<std::uint32_t> busy_id_{0};    // the running job's id; 0 idle; UINT32_MAX while try_start fills it
-    std::atomic<bool> cancel_{false};
+    Slot slots_[SLOTS];
+    std::uint32_t seq_ = 0;  // the engine's core only (try_start)
 };
 CoreOffloadWorker g_offload;
 CoreOffloadWorker* CoreOffloadWorker::self_ = &g_offload;
@@ -466,7 +482,7 @@ void handle_stats(int c) {
         "app: %s %s (%s %s) partition=%s rst=%s uptime=%.1fs crash=%s\n"
         "%s\n"
         "heap: internal free %u (lowest %u), largest %u; PSRAM free %u (lowest %u), largest %u; port buffers %u KB (peak %u)\n"
-        "stack_hwm: modem=%u net=%u audio=%u stats=%u maint=%u\n"
+        "stack_hwm: modem=%u net=%u audio=%u stats=%u maint=%u offload=%u\n"
         "link: peer %s rssi %d dBm, sent %" PRIu32 " (failed %" PRIu32 "), rx %" PRIu32 ", lost %" PRIu32
         ", underruns %" PRIu32 ", rep %" PRIu32 ", drop %" PRIu32 ", buf %" PRIu32 " ms\n"
         "link sends: no_tx_buf %" PRIu32 ", other %" PRIu32 " (last %s), no_ack %" PRIu32 ", q_full %" PRIu32 "\n"
@@ -481,7 +497,7 @@ void handle_stats(int c) {
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
         (unsigned)((sff::alloc_live().ext + sff::alloc_live().in) / 1024),
         (unsigned)((sff::alloc_live().ext_peak + sff::alloc_live().in_peak) / 1024),
-        hwm(g_h_modem), hwm(g_h_net), hwm(g_h_audio), hwm(g_h_stats), hwm(g_h_maint),
+        hwm(g_h_modem), hwm(g_h_net), hwm(g_h_audio), hwm(g_h_stats), hwm(g_h_maint), hwm(g_h_offload),
         ls.peer ? ls.peer_name : "-", ls.has_rssi ? ls.rssi_dbm : 0, ls.sent, ls.send_failed, ls.received,
         ls.lost, ls.underruns, ls.repeated, ls.dropped, ls.buffer_ms,
         nomem, other, last ? esp_err_to_name(last) : "-", noack, qfull,
@@ -554,11 +570,14 @@ void maint_task(void*) {
             else if (got == 2 && std::strcmp(name, "t1_incremental") == 0) k.t1_incremental.store(val);
             else if (got == 2 && std::strcmp(name, "gf_offload") == 0) k.gf_offload.store(val);
             else if (got == 2 && std::strcmp(name, "scfde_offload") == 0) k.scfde_offload.store(val);
-            char reply[192];
+            else if (got == 2 && std::strcmp(name, "t1_offload") == 0) k.t1_offload.store(val);
+            else if (got == 2 && std::strcmp(name, "find_offload") == 0) k.find_offload.store(val);
+            char reply[256];
             const int rn = std::snprintf(reply, sizeof reply,
-                                         "%srx_trim_slack %d, t1_incremental %d, gf_offload %d, scfde_offload %d; offload worker %lu jobs, %.1f s, %lu refused\n",
+                                         "%srx_trim_slack %d, t1_incremental %d, gf_offload %d, scfde_offload %d, t1_offload %d, find_offload %d; offload worker %lu jobs, %.1f s, %lu refused\n",
                                          (got == 2 || got <= 0) ? "" : "unknown knob; ", k.rx_trim_slack.load(),
                                          k.t1_incremental.load(), k.gf_offload.load(), k.scfde_offload.load(),
+                                         k.t1_offload.load(), k.find_offload.load(),
                                          (unsigned long)g_offload.jobs.load(), g_offload.busy_us.load() / 1e6,
                                          (unsigned long)g_offload.refused.load());
             send(c, reply, static_cast<std::size_t>(rn), 0);
@@ -606,6 +625,7 @@ void stats_task(void*) {
     int stall_windows = 0;
     std::uint64_t prev_idle0 = ulTaskGetIdleRunTimeCounterForCore(0), prev_idle1 = ulTaskGetIdleRunTimeCounterForCore(1);
     std::int64_t prev_t = esp_timer_get_time();
+    std::uint64_t prev_worker_us = g_offload.busy_us.load();
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(STATS_S * 1000));
         if (g_clear_stats.exchange(false)) {
@@ -627,6 +647,9 @@ void stats_task(void*) {
         const float idle0_pct = static_cast<float>(100.0 * static_cast<double>(idle0 - prev_idle0) / span_us);
         const float idle1_pct = static_cast<float>(100.0 * static_cast<double>(idle1 - prev_idle1) / span_us);
         prev_idle0 = idle0, prev_idle1 = idle1, prev_t = t_now;
+        const std::uint64_t worker_us = g_offload.busy_us.load();
+        const float worker_pct = static_cast<float>(100.0 * static_cast<double>(worker_us - prev_worker_us) / span_us);
+        prev_worker_us = worker_us;
         if (n == 0) {
             // the engine finished no step this window: where is core 1?
             ++stall_windows;
@@ -656,10 +679,10 @@ void stats_task(void*) {
         std::snprintf(eng, sizeof eng,
                       "engine steps %" PRIu32 ", busy %.1f%%, longest call %.1f ms; audio ticks late %" PRIu32
                       ", RX overruns %" PRIu32 ", TX underruns %" PRIu32 ", ring peaks RX %" PRIu32 " (window %" PRIu32
-                      ") TX %" PRIu32 ", PTT releases %" PRIu32 "; idle core 0 %.0f%% core 1 %.0f%%",
+                      ") TX %" PRIu32 ", PTT releases %" PRIu32 "; idle core 0 %.0f%% core 1 %.0f%%, worker %.0f%%",
                       n, busy_pct, worst / 1e3, late, over, g_rings->tx_underruns.load(),
                       g_rings->rx_peak_depth.load(), win_peak, g_rings->tx_peak_depth.load(),
-                      g_rings->ptt_releases.load(), idle0_pct, idle1_pct);
+                      g_rings->ptt_releases.load(), idle0_pct, idle1_pct, worker_pct);
         {
             // this window's time by engine section, and a log line for a window that overran
             std::uint64_t tot[sff::EngineProf::N];
@@ -827,12 +850,14 @@ extern "C" void app_main() {
     void* rings_mem = heap_caps_malloc(sizeof(solo::esp32::AudioRings), MALLOC_CAP_SPIRAM);
     g_rings = new (rings_mem) solo::esp32::AudioRings();
     {
-        // its stack in PSRAM (internal RAM is the scarce one): the worker only decodes, never touches flash
+        // its stack in PSRAM (internal RAM is the scarce one; the worker never touches flash). 24 KB: the search
+        // stages it runs keep arrays on the stack (4 KB overflowed; the modem task, which ran them before, has 28 KB)
         TaskHandle_t h = nullptr;
-        if (xTaskCreatePinnedToCoreWithCaps(CoreOffloadWorker::run, "offload", 4 * 1024, nullptr, 1, &h, 0,
+        if (xTaskCreatePinnedToCoreWithCaps(CoreOffloadWorker::run, "offload", 24 * 1024, nullptr, 1, &h, 0,
                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
             ESP_LOGE(TAG, "offload worker not started: decodes stay on the engine's core");
         g_offload.attach(h);
+        g_h_offload = h;
         if (h) sff::set_offload_worker(&g_offload);
     }
     g_h_modem = start_task(modem_task, "modem", 28 * 1024, 20, 1);

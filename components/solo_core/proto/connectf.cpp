@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <vector>
 
 namespace c1f {
 
@@ -163,7 +164,10 @@ std::vector<float> bit_llrs(const GridP& g, const float* E, std::size_t rows, st
 // Four bins at a time for independent recurrences (m is 8 or 16).
 void bins_energy(const GridP& g, std::span<const float> x, std::int64_t start, int n_sym, double cfo, float* E) {
     const int T = g.T, m = g.m;
-    static float buf[320];  // static: internal RAM on the S3; single-threaded prototype; T <= 320
+    // per thread (the engine's core and the offload worker); a vector so each task's TLS holds a pointer, not 1.3 KB
+    static thread_local std::vector<float> tl_buf;
+    if (tl_buf.size() < 320) tl_buf.resize(320);  // T <= 320
+    float* const buf = tl_buf.data();
     float c[32];
     for (int k = 0; k < m; ++k) c[k] = static_cast<float>(2 * std::cos(2 * PI * (g.f0 + cfo + k * g.rate) / g.fs));
     const std::int64_t len = static_cast<std::int64_t>(x.size());

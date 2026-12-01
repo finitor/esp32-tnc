@@ -241,8 +241,10 @@ struct Bins {
         const double w = (-2 * PI) * (g.f0 + f_mix) / g.fs;
         // kernel K[k][n] = e^{i w n} e^{-2 pi i k n / T} (float), rebuilt only when w changes (1,280 double cos/sin
         // pairs, about 24 ms on the S3: it was rebuilt every call)
-        static sff::int_vector<cf> K;  // single-threaded prototype; internal RAM on the S3 (read every sub-block)
-        static double K_w = 0.0;
+        // per thread: the engine's core and the offload worker each keep their own (each rebuilds it for its CFOs);
+        // internal RAM on the S3 when it fits (read every sub-block)
+        static thread_local sff::int_vector<cf> K;
+        static thread_local double K_w = 0.0;
         if (K.empty() || w != K_w) {
             K.resize(M * SB);
             for (int k = 0; k < M; ++k)

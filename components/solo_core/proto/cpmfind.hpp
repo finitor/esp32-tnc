@@ -88,6 +88,8 @@ public:
     void set_fine_points(int n) { fine_points_ = n; }  // fine-stage points a step (default: all at once)
     void set_read_budget(int rows, int cands) { read_rows_ = rows, read_cands_ = cands; }  // header reads, a step
     bool step(std::span<const float> x);  // true once done
+    bool done() const { return done_; }
+    bool uses_tracker() const { return stage_ == Stage::detect; }  // the coarse stage reads the tracker, the rest only x
     const std::optional<solo::cpm::Lock>& result() const { return out_; }
 
 private:
