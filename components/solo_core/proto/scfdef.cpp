@@ -3,6 +3,7 @@
 // Transcribed from native/core/scfde/scfde.cpp at b1a25ab; the stage comments name the native function each part
 // follows.
 #include "scfdef.hpp"
+#include "offload.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -980,10 +981,26 @@ struct StreamDetectorF::Impl {
     mutable std::vector<std::shared_ptr<LdpcPaced>> ldpc_pool;
 
     std::shared_ptr<LdpcPaced> take_ldpc(const LdpcGraph& g) const {
+        std::shared_ptr<LdpcPaced> got;
         for (auto& d : ldpc_pool)
-            if (d.use_count() == 1 && &d->graph() == &g && d->phi() == ldpc_phi) return d;
-        ldpc_pool.push_back(std::make_shared<LdpcPaced>(g, ldpc_phi));
-        return ldpc_pool.back();
+            if (d.use_count() == 1 && &d->graph() == &g && d->phi() == ldpc_phi) {
+                got = d;
+                break;
+            }
+        if (!got) got = ldpc_pool.emplace_back(std::make_shared<LdpcPaced>(g, ldpc_phi));
+        // Keep at most one idle decoder a graph: the pool kept every decoder that overlapping jobs ever needed, and
+        // grew by over 1 MB of PSRAM in four sessions until a board ran out (2026-11-30). Only this core takes
+        // decoders, so one held by nobody but the pool (use_count 1) can be freed; one an offload job holds can't.
+        std::vector<const LdpcGraph*> idle;
+        std::erase_if(ldpc_pool, [&](const std::shared_ptr<LdpcPaced>& d) {
+            if (d.use_count() != 1) return false;
+            if (std::find(idle.begin(), idle.end(), &d->graph()) == idle.end()) {
+                idle.push_back(&d->graph());
+                return false;
+            }
+            return true;
+        });
+        return got;
     }
     int ldpc_layers = 1;  // LDPC layers per step_decode call (set_ldpc_layers)
     // How far the high-pass and variance windows reach ahead of the sample they serve: HP_HALF, centred as native;
@@ -1173,13 +1190,27 @@ struct StreamDetectorF::Impl {
     bool step_decode_impl(Job& job) const {
         if (job.done) return false;
         if (job.cw >= 0) {
-            const auto t0 = now_ticks();
-            const long l0 = job.ldpc->layers_run();
-            const bool fin = job.ldpc->step(ldpc_layers);
-            prof.ldpc += now_ticks() - t0;
-            prof.ldpc_layers += static_cast<std::uint64_t>(job.ldpc->layers_run() - l0);
-            job.ldpc_layers += job.ldpc->layers_run() - l0;
-            if (!fin) return true;
+            // The codeword's LDPC decode: on the OffloadWorker when one is free (the worker's slice holds its own
+            // reference to the pooled decoder, so the pool can't hand it to another job until the worker lets go),
+            // else ldpc_layers layers a call here.
+            bool fin = false;
+            if (job.ldpc_job) {
+                if (!offload_worker()->done(job.ldpc_job)) return false;  // still decoding: no work done here
+                job.ldpc_job = 0;
+                fin = true;
+            } else if (offload_worker() && knobs().scfde_offload.load(std::memory_order_relaxed) && !job.ldpc->done()) {
+                std::shared_ptr<LdpcPaced> d = job.ldpc;
+                if ((job.ldpc_job = offload_worker()->try_start([d] { return d->step(64); }))) return true;
+            }
+            if (!fin) {
+                const auto t0 = now_ticks();
+                const long l0 = job.ldpc->layers_run();
+                fin = job.ldpc->step(ldpc_layers);
+                prof.ldpc += now_ticks() - t0;
+                prof.ldpc_layers += static_cast<std::uint64_t>(job.ldpc->layers_run() - l0);
+                job.ldpc_layers += job.ldpc->layers_run() - l0;
+                if (!fin) return true;
+            }
             if (!job.ldpc->ok()) job.cw_ok = false;
             job.cw_data.insert(job.cw_data.end(), job.ldpc->payload().begin(), job.ldpc->payload().end());
             ++job.sub;
@@ -1234,6 +1265,7 @@ std::vector<Trigger> StreamDetectorF::feed(std::span<const float> rx_8k) { retur
 Job StreamDetectorF::start_decode(const Trigger& t, std::uint32_t m) const { return impl_->start_decode(t, m); }
 bool StreamDetectorF::step_decode(Job& job) const { return impl_->step_decode(job); }
 void StreamDetectorF::set_ldpc_layers(int n) { impl_->ldpc_layers = std::max(1, n); }
+std::shared_ptr<LdpcPaced> StreamDetectorF::decoder(const solo::codes::Spec& s) const { return impl_->take_ldpc(impl_->graph(s)); }
 void StreamDetectorF::set_ldpc_phi(Phi phi) {
     impl_->ldpc_phi = phi;
     std::erase_if(impl_->ldpc_pool, [&](const auto& d) { return d.use_count() == 1 && d->phi() != phi; });

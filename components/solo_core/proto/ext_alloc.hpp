@@ -27,6 +27,9 @@ inline AllocLive& alloc_live() {
     return a;
 }
 
+// Called with the request's size when an ExtAlloc or IntAlloc allocation fails, just before it throws bad_alloc (the
+// board records the heaps; std::set_new_handler doesn't see these, which bypass operator new).
+inline void (*ext_oom_hook)(std::size_t bytes) = nullptr;
 template <typename T>
 struct ExtAlloc {
     using value_type = T;
@@ -42,7 +45,10 @@ struct ExtAlloc {
 #else
         void* p = std::malloc(bytes);
 #endif
-        if (!p && bytes) throw std::bad_alloc();
+        if (!p && bytes) {
+            if (ext_oom_hook) ext_oom_hook(bytes);
+            throw std::bad_alloc();
+        }
         auto& a = alloc_live();
         a.ext += bytes, a.ext_peak = std::max(a.ext_peak, a.ext);
         return static_cast<T*>(p);
@@ -84,7 +90,10 @@ struct IntAlloc {
 #else
         void* p = std::malloc(bytes);
 #endif
-        if (!p && bytes) throw std::bad_alloc();
+        if (!p && bytes) {
+            if (ext_oom_hook) ext_oom_hook(bytes);
+            throw std::bad_alloc();
+        }
         auto& a = alloc_live();
         a.in += bytes, a.in_peak = std::max(a.in_peak, a.in);
         return static_cast<T*>(p);

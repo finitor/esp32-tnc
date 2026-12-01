@@ -94,6 +94,9 @@ struct TxBlock {
 struct AudioRings {
     static constexpr std::size_t RING_BLOCKS = 128;       // 1.28 s at 10 ms/block
     static constexpr std::size_t DEFAULT_MAX_TX = 50;     // 500 ms look-ahead during active TX (absorbs 400 ms stall)
+    // The longest the audio tick holds PTT with silence through an engine stall mid-TX before it unkeys: a burst with
+    // 2 s of dead air in it is lost anyway, and a wedged engine must not leave the transmitter keyed.
+    static constexpr std::uint32_t MAX_UNDERRUN_HOLD = 200;  // 10 ms ticks
 
     SpscRing<RxBlock, RING_BLOCKS> rx;
     SpscRing<TxBlock, RING_BLOCKS> tx;
@@ -110,6 +113,9 @@ struct AudioRings {
     std::atomic<std::uint32_t> tx_underruns{0};
     std::atomic<std::uint32_t> rx_peak_depth{0};
     std::atomic<std::uint32_t> tx_peak_depth{0};
+    std::atomic<std::uint32_t> rx_win_peak{0};  // since the stats task last reset it (main.cpp)
+    std::atomic<std::uint32_t> ptt_releases{0};  // times the tick unkeyed through a stall (MAX_UNDERRUN_HOLD)
+    std::uint32_t underrun_run = 0;              // the audio tick's own: consecutive underrun ticks
 
     static void update_peak(std::atomic<std::uint32_t>& peak, std::size_t cur) {
         std::uint32_t prev = peak.load(std::memory_order_relaxed);
@@ -123,7 +129,9 @@ inline void audio_tick_10ms(AudioRings& rings, link8k_t& link, RadioState& radio
                             bool& active_tx, std::uint8_t led_brightness = SOLO_LED_DEFAULT_BRIGHTNESS) {
     static constexpr std::array<std::int16_t, LINK8K_FRAME_SAMPLES> ZEROS{};
     TxBlock tx_blk{};
+    const bool stalled_too_long = rings.underrun_run >= AudioRings::MAX_UNDERRUN_HOLD;
     if (rings.tx.pop(tx_blk)) {
+        rings.underrun_run = 0;
         active_tx = tx_blk.ptt;
         radio.ptt_modem.store(active_tx, std::memory_order_release);
         link8k_tx(&link, tx_blk.samples.data(), tx_blk.samples.size(), active_tx, now_ms);
@@ -132,15 +140,19 @@ inline void audio_tick_10ms(AudioRings& rings, link8k_t& link, RadioState& radio
         // so the engine's now_ clock pauses cleanly while the final buffered TX tail airs.
         std::array<std::int16_t, LINK8K_FRAME_SAMPLES> dummy{};
         (void)link8k_rx(&link, dummy.data(), dummy.size(), /*local_keyed=*/true, now_ms);
-    } else if (active_tx && rings.engine_ptt.load(std::memory_order_acquire)) {
+    } else if (active_tx && rings.engine_ptt.load(std::memory_order_acquire) && !stalled_too_long) {
         // Engine is still mid-TX but stalled past the TX ring depth: count underrun and hold
-        // PTT with silence rather than dropping carrier mid-burst.
+        // PTT with silence rather than dropping carrier mid-burst (for up to MAX_UNDERRUN_HOLD ticks).
         rings.tx_underruns.fetch_add(1, std::memory_order_relaxed);
+        if (++rings.underrun_run == AudioRings::MAX_UNDERRUN_HOLD) rings.ptt_releases.fetch_add(1, std::memory_order_relaxed);
         link8k_tx(&link, ZEROS.data(), ZEROS.size(), true, now_ms);
         rings.mon.push_if_enabled(ZEROS.data());
         std::array<std::int16_t, LINK8K_FRAME_SAMPLES> dummy{};
         (void)link8k_rx(&link, dummy.data(), dummy.size(), /*local_keyed=*/true, now_ms);
     } else {
+        // Unkeyed: the burst ended, or the engine stalled mid-TX past MAX_UNDERRUN_HOLD (underrun_run stays at the
+        // limit, so the tick keeps listening until the engine's next TX block arrives).
+        if (!rings.engine_ptt.load(std::memory_order_acquire)) rings.underrun_run = 0;
         active_tx = false;
         radio.ptt_modem.store(false, std::memory_order_release);
         link8k_tx(&link, ZEROS.data(), ZEROS.size(), false, now_ms);
@@ -149,8 +161,10 @@ inline void audio_tick_10ms(AudioRings& rings, link8k_t& link, RadioState& radio
         rings.mon.push_if_enabled(rx_blk.samples.data());
         if (!rings.rx.push(rx_blk)) {
             rings.rx_overruns.fetch_add(1, std::memory_order_relaxed);
+            AudioRings::update_peak(rings.rx_win_peak, AudioRings::RING_BLOCKS);
         } else {
             AudioRings::update_peak(rings.rx_peak_depth, rings.rx.size());
+            AudioRings::update_peak(rings.rx_win_peak, rings.rx.size());
         }
     }
     solo_led_update(active_tx, rings.listening.load(std::memory_order_relaxed), led_brightness);

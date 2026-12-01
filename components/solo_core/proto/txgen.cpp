@@ -173,14 +173,20 @@ ScfdeSource::ScfdeSource(const solo::scfde::Spec& s, const std::vector<std::vect
     if (hdr_row < 0) throw std::runtime_error("SC-FDE header word missing");
     const std::int8_t* hseq = cb + static_cast<std::size_t>(hdr_row) * static_cast<std::size_t>(n_hs);
     const int half_h = b->hdr_blks * b->n_blk;
-    // preamble, then [UW, UW, block] for HDR1, CW0, HDR2, CW1.., then [UW, UW]
-    std::vector<cd> syms;
-    for (int i = 0; i < sc::N_PRE_POS; ++i) syms.insert(syms.end(), uw.begin(), uw.end());
-    for (int i = 0; i < sc::N_PRE_NEG; ++i) for (cd u : uw) syms.push_back(-u);
+    // preamble, then [UW, UW, block] for HDR1, CW0, HDR2, CW1.., then [UW, UW]. Written straight into syms_ at its
+    // final size (each value cast to float as before): growing a complex<double> copy by inserts first needed a
+    // contiguous PSRAM block up to 4x syms_'s, and its bad_alloc rebooted board A mid-session (2026-11-30).
+    const std::size_t n_blocks = static_cast<std::size_t>(2 * b->hdr_blks + n_cw * b->blks_per_cw);
+    syms_.clear();
+    syms_.reserve(static_cast<std::size_t>(sc::N_PRE_POS + sc::N_PRE_NEG) * uw.size() +
+                  n_blocks * (2 * uw.size() + static_cast<std::size_t>(b->n_blk)) + 2 * uw.size());
+    auto put = [&](cd v) { syms_.emplace_back(static_cast<float>(v.real()), static_cast<float>(v.imag())); };
+    for (int i = 0; i < sc::N_PRE_POS; ++i) for (cd u : uw) put(u);
+    for (int i = 0; i < sc::N_PRE_NEG; ++i) for (cd u : uw) put(-u);
     auto append_block = [&](const cd* blk) {
-        syms.insert(syms.end(), uw.begin(), uw.end());
-        syms.insert(syms.end(), uw.begin(), uw.end());
-        syms.insert(syms.end(), blk, blk + b->n_blk);
+        for (cd u : uw) put(u);
+        for (cd u : uw) put(u);
+        for (int k = 0; k < b->n_blk; ++k) put(blk[k]);
     };
     std::vector<cd> hblk(static_cast<std::size_t>(b->n_blk));
     for (int hb = 0; hb < b->hdr_blks; ++hb) {
@@ -194,10 +200,8 @@ ScfdeSource::ScfdeSource(const solo::scfde::Spec& s, const std::vector<std::vect
     }
     for (int cw = 1; cw < n_cw; ++cw)
         for (int r = 0; r < b->blks_per_cw; ++r) append_block(cw_syms[static_cast<std::size_t>(cw)].data() + r * b->n_blk);
-    syms.insert(syms.end(), uw.begin(), uw.end());
-    syms.insert(syms.end(), uw.begin(), uw.end());
-    syms_.reserve(syms.size());
-    for (const auto& v : syms) syms_.emplace_back(static_cast<float>(v.real()), static_cast<float>(v.imag()));
+    for (cd u : uw) put(u);
+    for (cd u : uw) put(u);
     // the RRC (make_band_tables), unit energy
     sps_ = b->sps();
     half_ = b->rrc_half_syms * sps_;

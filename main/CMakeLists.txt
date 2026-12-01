@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.cpp"
+    SRCS "main.cpp" "stall_sample.S"
     INCLUDE_DIRS "."
     REQUIRES solo_core host_net link8k esp_timer app_update
 )

@@ -48,6 +48,7 @@ struct Job : PacedDecode {
     std::vector<std::uint8_t> cw_data;
     std::shared_ptr<LdpcPaced> ldpc;  // from the detector's pool, for the job's codewords
     long ldpc_layers = 0;             // LDPC layers this job has run
+    std::uint32_t ldpc_job = 0;       // the OffloadWorker's job running ldpc to its end (0: decoding inline)
     float frac = 0.0f;                // decimated only: the burst's fractional timing, in decimated samples
 };
 
@@ -64,6 +65,9 @@ public:
     bool step_decode(Job& job) const;  // true if it did work this call
     void set_ldpc_layers(int n);       // LDPC layers per step_decode call (default 1)
     void set_ldpc_phi(Phi phi);        // LDPC phi (default Phi::fast, bit-exact with native)
+    // A float LDPC decoder for `s` from the detector's pool (its graph shared with the jobs'), not in use by any job;
+    // the engine's chase-combining decodes with it instead of native's double-precision decode_many.
+    std::shared_ptr<LdpcPaced> decoder(const solo::codes::Spec& s) const;
     // Trailing high-pass and variance windows in place of native's centred ones: triggers 0.5 s sooner, detection
     // no longer as native's (judged by rates, mac/bench_scfdef). Resets the detector. Default off.
     void set_causal_windows(bool on);

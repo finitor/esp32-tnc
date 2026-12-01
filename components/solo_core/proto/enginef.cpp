@@ -42,6 +42,7 @@
 
 #include "codes/codes.hpp"
 #include "config/config.hpp"
+#include "constellation/constellation.hpp"
 #include "connect/connect.hpp"
 #include "cpm/cpm.hpp"
 #include "dsp/dsp.hpp"
@@ -60,13 +61,28 @@ EngineProf& eprof() {
     static EngineProf p;
     return p;
 }
+Knobs& knobs() {
+    static Knobs k;
+    return k;
+}
+namespace {
+OffloadWorker* g_offload_worker = nullptr;
+}
+void set_offload_worker(OffloadWorker* w) { g_offload_worker = w; }
+OffloadWorker* offload_worker() { return g_offload_worker; }
 
 namespace {
 
 constexpr int BLOCK_8K = 80;
-// How far past its 30 s the receive buffer may grow while jobs hold it (a lock streams a whole burst: the longest,
-// a 24 s fsk16r25 broadcast, fits); beyond it they are dropped. The buffer's capacity is reserved for it.
-constexpr std::size_t RX_HOLD_LIMIT = 32 * 8000;
+// How far past its trim point the receive buffer may grow while jobs hold it (a lock streams a whole burst: the longest,
+// a 24 s fsk16r25 broadcast, fits); beyond it they are dropped. The buffer's capacity is reserved for it. 27 s (was
+// 32 s past 30 s) keeps the reservation at its old 62 s with RX_TRIM_SLACK's 5 s added: PSRAM fell to 321 KB free
+// after a session (2026-11-30).
+constexpr std::size_t RX_HOLD_LIMIT = 27 * 8000;
+// The receive buffer keeps 30 s and is trimmed once it is this far past that. Trimming erases from the front of a
+// PSRAM vector, moving the whole 30 s (about 1 MB, ~72 ms on the S3), so trimming every 0.5 s cost a seventh of the
+// engine's core while idle; every 5 s it costs a seventieth. The job holds below are measured from the trim point.
+constexpr std::size_t RX_TRIM_SLACK = 5 * 8000;
 
 // The port's SC-FDE detector in the station's configuration (proto/station: the phi table, trailing detector windows,
 // LDPC layers a decode step).
@@ -669,7 +685,7 @@ public:
           rng_(seed) {
         phase_ = Phase::IDLE;
         nonce_ = draw_nonce();
-        rx_f_.reserve(static_cast<std::size_t>(30 * config::FS) + RX_HOLD_LIMIT + 4000 + BLOCK_8K);
+        rx_f_.reserve(static_cast<std::size_t>(30 * config::FS) + RX_TRIM_SLACK + RX_HOLD_LIMIT + BLOCK_8K);
         reset_cpm_tracks();
     }
 
@@ -1107,15 +1123,18 @@ public:
         step_conn_scans();
         step_cpm_finds();
         step_t1_jobs();
+        const std::size_t TRIM_AT =
+            MAX_RX + static_cast<std::size_t>(std::clamp<int>(knobs().rx_trim_slack.load(std::memory_order_relaxed), 80,
+                                                              static_cast<int>(RX_TRIM_SLACK)));
         constexpr std::size_t RX_HOLD_MAX = 5 * config::FS;  // a tier-1 search may hold a trim this long, then drops
-        if (rx_f_.size() > MAX_RX + RX_HOLD_MAX) t1_jobs_.clear();
+        if (rx_f_.size() > TRIM_AT + RX_HOLD_MAX) t1_jobs_.clear();
         // Every job that holds the buffer, a lock's stream included, goes past RX_HOLD_LIMIT: the buffer's growth is
         // bounded (its capacity is reserved for this at construction, so it never reallocates).
-        if (rx_f_.size() > MAX_RX + RX_HOLD_LIMIT) {
+        if (rx_f_.size() > TRIM_AT + RX_HOLD_LIMIT) {
             drop_rx_jobs();
             for (auto& [gname, cs] : cpm_) cs.stream.reset(), cs.lock.reset();
         }
-        if (rx_f_.size() > MAX_RX + 4000 && !rx_jobs_active()) {
+        if (rx_f_.size() > TRIM_AT && !rx_jobs_active()) {
             EScope es(EngineProf::rx_trim);
             const std::size_t drop = rx_f_.size() - MAX_RX;
             rx_f_.erase(rx_f_.begin(), rx_f_.begin() + static_cast<std::ptrdiff_t>(drop));
@@ -1840,6 +1859,21 @@ private:
         double done_t = 0.0;
     };
     std::map<T1Site, T1Job> t1_jobs_;
+    // How far each site's last finished search reached (absolute), for its keys and CFOs: the next search with the
+    // same keys and CFOs starts T1_OVERLAP before it rather than at the call's lo (Knobs::t1_incremental). A search
+    // over the same samples with the same keys finds the same bursts, so this only skips repeated work. The overlap
+    // covers the fine stage's +-2 symbols around a coarse start.
+    struct T1Covered {
+        std::vector<std::uint32_t> keys;
+        std::vector<double> cfos;
+        std::int64_t hi_abs = -1;
+    };
+    std::map<T1Site, T1Covered> t1_covered_;
+    static constexpr std::int64_t T1_OVERLAP = 2 * 320;  // two c16r25 symbols
+    void note_t1_covered(T1Site site, const T1Job& j) {
+        auto& c = t1_covered_[site];
+        c.keys = j.keys, c.cfos = j.cfos, c.hi_abs = j.origin + j.hi;
+    }
     bool t1_pending_ = false;
     bool t1_running(T1Site site) const {
         const auto it = t1_jobs_.find(site);
@@ -1874,7 +1908,7 @@ private:
                 it = t1_jobs_.erase(it);
                 continue;
             }
-            if (!j.done) run_t1_job(j, T1_UNITS);
+            if (!j.done && run_t1_job(j, T1_UNITS)) note_t1_covered(it->first, j);
             if (j.done && now_ - j.done_t > T1_KEEP_S) {
                 it = t1_jobs_.erase(it);
                 continue;
@@ -1916,9 +1950,18 @@ private:
         T1Job j;
         j.keys.assign(keys.begin(), keys.end());
         j.cfos.assign(cfos.begin(), cfos.end());
+        if (knobs().t1_incremental.load(std::memory_order_relaxed)) {
+            const auto it = t1_covered_.find(site);
+            if (it != t1_covered_.end() && it->second.hi_abs >= 0 && it->second.keys == j.keys && it->second.cfos == j.cfos)
+                lo = std::max(lo, it->second.hi_abs - rx_origin_ - T1_OVERLAP);
+            if (lo > hi) return std::nullopt;  // nothing new since a finished search: its miss stands
+        }
         j.lo = lo, j.hi = hi, j.origin = rx_origin_;
         j.scan.emplace(t1_grid(), lo, hi, j.cfos[0], j.keys, tier1::THRESH_1E6);
-        if (run_t1_job(j, T1_UNITS)) return j.res;  // a small search done at once
+        if (run_t1_job(j, T1_UNITS)) {  // a small search done at once
+            note_t1_covered(site, j);
+            return j.res;
+        }
         t1_jobs_.emplace(site, std::move(j));
         t1_pending_ = true;
         return std::nullopt;
@@ -2813,7 +2856,11 @@ private:
         return try_rx_cpm();
     }
 
+    // Chase combining, in float: native's double-precision arithmetic is software-emulated on the S3 (its FPU is
+    // single precision), and its whole-codeword decode_many ran unpaced inside an SC-FDE decode step. The decode is
+    // the port's LdpcPaced (Phi::fast, bit-exact with decode_many) from the detector's pool.
     void try_chase_combine_scfde(scfde::ReceiveResult& res) {
+        EScope es(EngineProf::chase);
         if (res.spec == nullptr || res.cw_llrs.size() != res.crc_ok.size()) return;
         const auto* sub = config::submode(res.spec->submode_name);
         if (!sub) return;
@@ -2838,9 +2885,9 @@ private:
             float best_cos = 0.0f;
             std::size_t best_bi = bank.size();
             for (std::size_t bi = 0; bi < bank.size(); ++bi) {
-                double dot = 0.0;
-                for (std::size_t k = 0; k < nbits; ++k) dot += static_cast<double>(bank[bi].llr[k]) * static_cast<double>(plain_f[k]);
-                const float cos_sim = static_cast<float>(dot / (static_cast<double>(bank[bi].norm) * static_cast<double>(norm_new)));
+                float dot = 0.0f;
+                for (std::size_t k = 0; k < nbits; ++k) dot += bank[bi].llr[k] * plain_f[k];
+                const float cos_sim = dot / (bank[bi].norm * norm_new);
                 if (cos_sim > best_cos) { best_cos = cos_sim; best_bi = bi; }
             }
 
@@ -2848,12 +2895,22 @@ private:
             if (best_bi < bank.size() && best_cos > 0.10f) {
                 Mat<float> comb(1, nbits);
                 for (std::size_t k = 0; k < nbits; ++k) comb[0][k] = bank[best_bi].llr[k] + plain_f[k];
-                const std::array<std::uint32_t, 1> masks = {crc_mask};
-                const std::array<int, 1> indices = {codes::PLAIN};
-                const auto dec = codes::decode_many(cspec, comb, masks, indices)[0];
-                if (dec.ok) {
+                bool dec_ok = false;
+                std::vector<std::uint8_t> dec_data;
+                if (const auto ld = scfde_det_ ? scfde_det_->decoder(cspec) : nullptr) {
+                    ld->start(std::span<const float>(comb[0], nbits), crc_mask, codes::PLAIN);
+                    while (!ld->step(64)) {}
+                    dec_ok = ld->ok();
+                    if (dec_ok) dec_data = ld->payload();
+                } else {
+                    const std::array<std::uint32_t, 1> masks = {crc_mask};
+                    const std::array<int, 1> indices = {codes::PLAIN};
+                    auto dec = codes::decode_many(cspec, comb, masks, indices)[0];
+                    dec_ok = dec.ok, dec_data = std::move(dec.data);
+                }
+                if (dec_ok) {
                     res.crc_ok[cw] = true;
-                    res.payloads[cw] = dec.data;
+                    res.payloads[cw] = std::move(dec_data);
                     bank.erase(bank.begin() + static_cast<std::ptrdiff_t>(best_bi));
                     decoded = true;
                 }
@@ -2875,6 +2932,50 @@ private:
         }
     }
 
+    // scfde::redecode_llrs(res, BCAST_CRC_MASK) as the check below uses it, on the port: codeword 0 first, and the
+    // rest only when it is a broadcast's (CRC under the mask, 7+ bytes, a broadcast magic byte). Native's decoded every
+    // codeword with double-precision decode_many, unpaced, after every session burst that wasn't accepted: seconds of
+    // the engine's core, and its matrices' allocations rebooted the control firmware (bad_alloc, 2026-11-30).
+    // The float LdpcPaced (Phi::fast) is bit-exact with decode_many.
+    scfde::ReceiveResult redecode_bcast_f(const scfde::ReceiveResult& src) {
+        scfde::ReceiveResult out = src;
+        out.payloads.clear();
+        out.crc_ok.clear();
+        const auto* bd = src.spec ? scfde::band(src.spec->band) : nullptr;
+        if (!bd || !scfde_det_) return out;
+        const auto* sub = config::submode(src.spec->submode_name);
+        const auto& cspec = codes::spec(*sub);
+        const auto* cs = constellation::find(sub->constellation);
+        const int n_sub = std::max(1, (bd->blks_per_cw * bd->n_blk) / std::max(1, sub->coded_bits / cs->m));
+        const auto ld = scfde_det_->decoder(cspec);
+        auto decode_cw = [&](std::size_t cw) {
+            const auto& llr = src.cw_llrs[cw];
+            bool ok = !llr.empty();
+            std::vector<std::uint8_t> data;
+            for (int si = 0; ok && si < n_sub; ++si) {
+                const std::size_t off = static_cast<std::size_t>(si * sub->coded_bits);
+                if (off + static_cast<std::size_t>(sub->coded_bits) > llr.size()) {
+                    ok = false;
+                    break;
+                }
+                ld->start(std::span<const float>(llr.data() + off, static_cast<std::size_t>(sub->coded_bits)),
+                          BCAST_CRC_MASK, static_cast<int>(cw) * n_sub + si);
+                while (!ld->step(64)) {}
+                if (!ld->ok()) ok = false;
+                data.insert(data.end(), ld->payload().begin(), ld->payload().end());
+            }
+            out.payloads.push_back(llr.empty() ? std::vector<std::uint8_t>{} : std::move(data));
+            out.crc_ok.push_back(ok);
+        };
+        if (src.cw_llrs.empty()) return out;
+        decode_cw(0);
+        const bool bcast = out.crc_ok[0] && out.payloads[0].size() >= 7U &&
+                           (out.payloads[0][0] == BCAST_MAGIC || out.payloads[0][0] == BCAST_FRAG_MAGIC);
+        if (!bcast) return out;
+        for (std::size_t cw = 1; cw < src.cw_llrs.size(); ++cw) decode_cw(cw);
+        return out;
+    }
+
     bool finish_session_scfde(scfde::ReceiveResult& res) {
         try_chase_combine_scfde(res);
         if (accept_rx_chunks(res.payloads, res.crc_ok, res.cfo, res.spec ? res.spec->name : std::string_view{}, res.mer_db, res.fade_db)) {
@@ -2883,7 +2984,7 @@ private:
         // If a third-party SC-FDE broadcast burst arrives during a session, re-decode its already-demapped
         // LLRs under BCAST_CRC_MASK without re-equalizing or disturbing the active session.
         if (!bcast_groups_.empty() && res.spec != nullptr) {
-            const auto bres = scfde::redecode_llrs(res, BCAST_CRC_MASK);
+            const auto bres = redecode_bcast_f(res);
             if (!bres.crc_ok.empty() && bres.crc_ok[0] &&
                 bres.payloads[0].size() >= 7U &&
                 (bres.payloads[0][0] == BCAST_MAGIC || bres.payloads[0][0] == BCAST_FRAG_MAGIC)) {
@@ -3284,16 +3385,25 @@ private:
         // the data CW's GF(M) LDPC decode on the port, paced: GF_EDGES edges a tick (native decoded it whole)
         const int j = d.next_cw;
         const auto& c_dat = codes::spec(*d.r.spec);
-        if (!d.gf) {
+        if (!d.gf.p) {
             const auto& sv = d.r.soft[static_cast<std::size_t>(d.r.n_ctl_slots + j)];
-            d.gf = std::make_unique<GfPaced>(gf_graph(c_dat));
-            d.gf->start(sv, d.for_bcast ? BCAST_CRC_MASK : 0U, j + 1);
+            d.gf.p = std::make_unique<GfPaced>(gf_graph(c_dat));
+            d.gf.p->start(sv, d.for_bcast ? BCAST_CRC_MASK : 0U, j + 1);
+            if (offload_worker() && knobs().gf_offload.load(std::memory_order_relaxed)) {
+                GfPaced* g = d.gf.p.get();
+                d.gf.id = offload_worker()->try_start([g] { return g->step(GF_EDGES); });
+            }
         }
-        if (!d.gf->step(GF_EDGES)) return false;
+        if (d.gf.id) {
+            if (!offload_worker()->done(d.gf.id)) return false;
+            d.gf.id = 0;
+        } else if (!d.gf.p->step(GF_EDGES)) {
+            return false;
+        }
         ++d.next_cw;
-        const bool dec_ok = d.gf->ok();
+        const bool dec_ok = d.gf.p->ok();
         d.crc_ok[static_cast<std::size_t>(j)] = dec_ok;
-        if (dec_ok) d.payloads[static_cast<std::size_t>(j)] = d.gf->payload();
+        if (dec_ok) d.payloads[static_cast<std::size_t>(j)] = d.gf.p->payload();
         d.gf.reset();
         struct { bool ok; } dec{dec_ok};
         if (d.next_cw < d.n_data) {
@@ -3478,6 +3588,24 @@ private:
     std::int64_t rx_total_samps_ = 0;
     std::map<std::string, CpmState> cpm_;
     int max_cap_ = 2;  // the widest session this station makes (0: 500 Hz, 1: 1 kHz, 2: 2.3 kHz)
+    // A data CW's decoder and the OffloadWorker job running it. Dropping one the worker holds (a reset, a newer
+    // decode replacing it, the engine's end) first stops the worker, so the decoder is never freed under it.
+    struct GfJob {
+        std::unique_ptr<GfPaced> p;
+        std::uint32_t id = 0;  // the OffloadWorker's job running p, 0 for none
+        GfJob() = default;
+        GfJob(GfJob&& o) noexcept : p(std::move(o.p)), id(std::exchange(o.id, 0U)) {}
+        GfJob& operator=(GfJob&& o) noexcept {
+            if (this != &o) stop(), p = std::move(o.p), id = std::exchange(o.id, 0U);
+            return *this;
+        }
+        ~GfJob() { stop(); }
+        void stop() {
+            if (id && offload_worker()) offload_worker()->cancel_wait(id);
+            id = 0;
+        }
+        void reset() { stop(), p.reset(); }
+    };
     struct PendingCpmDecode {
         ReceivedF r;
         int n_data = 0;
@@ -3487,7 +3615,7 @@ private:
         double finished_at = 0.0;
         double next_at = 0.0;
         bool for_bcast = false;
-        std::unique_ptr<GfPaced> gf;  // the data CW being decoded (the port's paced GF(M) LDPC)
+        GfJob gf;  // the data CW being decoded (the port's paced GF(M) LDPC)
     };
     std::optional<PendingCpmDecode> pending_cpm_dec_;
 

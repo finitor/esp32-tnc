@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -14,17 +15,19 @@
 
 #include "arq/engine.hpp"
 #include "solo_host/solo_host.hpp"
+#include "offload.hpp"
 
 namespace sff {
 
 // Where the port engine's time goes, by section: totals since the start, and the last step's (the board reports the
 // slowest step's). Ticks of eprof_ticks (cycles on the S3; set it to read the engine's profile; unset, zero).
 struct EngineProf {
-    enum Section { tx_build, tx_cond, scfde_feed, scfde_decode, conn, cpm_find, cpm_rx, cpm_finish, cpm_decode, tier1, track, rx_trim, N };
+    enum Section { tx_build, tx_cond, scfde_feed, scfde_decode, conn, cpm_find, cpm_rx, cpm_finish, cpm_decode, tier1, track, rx_trim, chase, N };
     std::uint64_t total[N] = {}, step[N] = {};
     static const char* name(int s) {
         static const char* n[N] = {"TX build", "TX conditioning", "SC-FDE feed", "SC-FDE decode", "CONNECT", "CPM search",
-                                   "CPM receive", "CPM finish", "CPM decode", "tier-1", "tracker feed", "RX trim"};
+                                   "CPM receive", "CPM finish", "CPM decode", "tier-1", "tracker feed", "RX trim",
+                                   "chase combine"};
         return n[s];
     }
 };
