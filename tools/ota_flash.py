@@ -4,6 +4,8 @@ ota_flash.py — Flash or query ESP32-S3 Solo TNC boards over USB CDC-NCM TCP (:
 
 Usage:
   ./tools/ota_flash.py stats [A|B|both|<ip>]
+  ./tools/ota_flash.py clear [A|B|both|<ip>]     (zero the overrun/underrun counters and peaks)
+  ./tools/ota_flash.py knob [A|B|both|<ip>] [<name> <value>]   (the engine's run-time switches)
   ./tools/ota_flash.py flash [A|B|both|<ip>] [build/esp32-tnc.bin]
   ./tools/ota_flash.py noise [A|B|both|<ip>] <dB|off>
 """
@@ -114,6 +116,19 @@ def main():
     if action == "stats":
         for name, ip in targets:
             cmd_stats(name, ip)
+    elif action == "clear":
+        for name, ip in targets:
+            with socket.create_connection((ip, MAINT_PORT), timeout=5) as s:
+                s.settimeout(5)
+                s.sendall(b"clear\n")
+                print(f"Board {name} ({ip}): {recv_line(s, 5.0)}")
+    elif action == "knob":
+        arg = " ".join(sys.argv[3:5])
+        for name, ip in targets:
+            with socket.create_connection((ip, MAINT_PORT), timeout=5) as s:
+                s.settimeout(5)
+                s.sendall(f"knob {arg}\n".encode())
+                print(f"Board {name} ({ip}): {recv_line(s, 5.0)}")
     elif action == "panic":
         for name, ip in targets:
             with socket.create_connection((ip, MAINT_PORT), timeout=5) as s:

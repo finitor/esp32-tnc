@@ -2,21 +2,24 @@
 """
 smoke_session.py — Two-board ARQ session smoke test over USB CDC-NCM.
 
-Board B (N0BBB) listens, board A (N0AAA) connects at BW500, then 64 B A->B, 64 B B->A and 512 B A->B
-go over the data ports (:8301) and A disconnects; command traffic is on :8300. Exits 0 when every step passes.
+One board listens, the other connects at BW500; 64 B goes each way, then a file (512 B by default) from caller
+to callee over the data ports (:8301), and the caller disconnects. Command traffic is on :8300.
+Exits 0 when every step of every session passes.
 
 Usage:
-  ./tools/smoke_session.py
+  ./tools/smoke_session.py [--caller A|B|alt] [--file-bytes N] [--repeat N]
+
+  --caller alt swaps the calling board each session (A first).
 """
+import argparse
 import os
 import socket
 import sys
 import threading
 import time
 
-A, B = "192.168.138.1", "192.168.178.1"
+BOARDS = {"A": ("192.168.138.1", "N0AAA"), "B": ("192.168.178.1", "N0BBB")}
 T0 = time.time()
-ok = True
 
 
 def ts():
@@ -24,7 +27,8 @@ def ts():
 
 
 class Tnc:
-    def __init__(self, name, ip):
+    def __init__(self, name):
+        ip, self.call = BOARDS[name]
         self.name, self.lines, self.data = name, [], bytearray()
         self.cmd = socket.create_connection((ip, 8300), timeout=5)
         self.dat = socket.create_connection((ip, 8301), timeout=5)
@@ -43,7 +47,7 @@ class Tnc:
             while b"\r" in buf:
                 line, buf = buf.split(b"\r", 1)
                 line = line.decode(errors="replace").strip()
-                if line and line not in ("IAMALIVE",) and not line.startswith("BUFFER"):
+                if line and line != "IAMALIVE" and not line.startswith("BUFFER"):
                     print(f"{ts()} {self.name} < {line}", flush=True)
                 with self.lock:
                     self.lines.append(line)
@@ -61,15 +65,17 @@ class Tnc:
         print(f"{ts()} {self.name} > {line}", flush=True)
         self.cmd.sendall(line.encode() + b"\r")
 
-    def wait_line(self, prefix, timeout):
+    def mark(self):
+        with self.lock:
+            return len(self.lines)
+
+    def wait_line(self, prefix, timeout, since=0):
         end = time.time() + timeout
-        seen = 0
         while time.time() < end:
             with self.lock:
-                for l in self.lines[seen:]:
+                for l in self.lines[since:]:
                     if l.startswith(prefix):
                         return l
-                seen = len(self.lines)
             time.sleep(0.1)
         return None
 
@@ -83,36 +89,71 @@ class Tnc:
         return False
 
 
-def step(name, cond):
-    global ok
-    print(f"{ts()} {'PASS' if cond else 'FAIL'}: {name}", flush=True)
-    ok = ok and bool(cond)
-    return cond
+def payload(tag, n):
+    return (tag.encode() + b" " + os.urandom(n).hex().encode())[:n]
 
 
-a, b = Tnc("A", A), Tnc("B", B)
-for t, call in ((a, "N0AAA"), (b, "N0BBB")):
-    t.send(f"MYCALL {call}")
-    t.send("BW500")
-    t.send("VERSION")
-b.send("LISTEN ON")
-step("both boards answer VERSION", a.wait_line("VERSION", 5) and b.wait_line("VERSION", 5))
+def session(caller, callee, file_bytes):
+    """One session, caller -> callee. Returns True when every step passed."""
+    ok = True
 
-a.send("CONNECT N0AAA N0BBB")
-ca, cb = a.wait_line("CONNECTED", 90), b.wait_line("CONNECTED", 90)
-if step("connect", ca and cb):
-    p1 = b"smoke A->B " + os.urandom(26).hex().encode()          # 64 B
-    p2 = b"smoke B->A " + os.urandom(26).hex().encode()          # 64 B
-    p3 = (b"file A->B " + os.urandom(251).hex().encode())[:512]  # 512 B
-    a.dat.sendall(p1)
-    step("64 B A->B", b.wait_data(p1, 120))
-    b.dat.sendall(p2)
-    step("64 B B->A", a.wait_data(p2, 120))
-    a.dat.sendall(p3)
-    step("512 B A->B", b.wait_data(p3, 180))
-    a.send("DISCONNECT")
-    step("disconnect", a.wait_line("DISCONNECTED", 90) and b.wait_line("DISCONNECTED", 90))
-b.send("LISTEN OFF")
-time.sleep(0.5)
-print(f"{ts()} RESULT: {'PASS' if ok else 'FAIL'}", flush=True)
-sys.exit(0 if ok else 1)
+    def step(name, cond):
+        nonlocal ok
+        print(f"{ts()} {'PASS' if cond else 'FAIL'}: {name}", flush=True)
+        ok = ok and bool(cond)
+        return cond
+
+    callee.send("LISTEN ON")
+    mc, me = caller.mark(), callee.mark()
+    caller.send(f"CONNECT {caller.call} {callee.call}")
+    if step(f"connect {caller.name}->{callee.name}",
+            caller.wait_line("CONNECTED", 90, mc) and callee.wait_line("CONNECTED", 90, me)):
+        p1 = payload(f"smoke {caller.name}->{callee.name}", 64)
+        p2 = payload(f"smoke {callee.name}->{caller.name}", 64)
+        p3 = payload(f"file {caller.name}->{callee.name}", file_bytes)
+        caller.dat.sendall(p1)
+        step(f"64 B {caller.name}->{callee.name}", callee.wait_data(p1, 120))
+        callee.dat.sendall(p2)
+        step(f"64 B {callee.name}->{caller.name}", caller.wait_data(p2, 120))
+        caller.dat.sendall(p3)
+        step(f"{file_bytes} B {caller.name}->{callee.name}", callee.wait_data(p3, 180 + file_bytes // 8))
+        mc, me = caller.mark(), callee.mark()
+        caller.send("DISCONNECT")
+        step("disconnect", caller.wait_line("DISCONNECTED", 90, mc) and callee.wait_line("DISCONNECTED", 90, me))
+    if not ok:  # leave both boards idle for the next session: a half-closed session answers CONNECT with WRONG
+        caller.send("ABORT")
+        callee.send("ABORT")
+        time.sleep(3)
+    callee.send("LISTEN OFF")
+    time.sleep(0.5)
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument("--caller", choices=["A", "B", "alt"], default="A")
+    ap.add_argument("--file-bytes", type=int, default=512)
+    ap.add_argument("--repeat", type=int, default=1)
+    args = ap.parse_args()
+
+    tnc = {name: Tnc(name) for name in BOARDS}
+    for t in tnc.values():
+        t.send(f"MYCALL {t.call}")
+        t.send("BW500")
+        t.send("VERSION")
+    ok = bool(tnc["A"].wait_line("VERSION", 5) and tnc["B"].wait_line("VERSION", 5))
+    print(f"{ts()} {'PASS' if ok else 'FAIL'}: both boards answer VERSION", flush=True)
+
+    results = []
+    for i in range(args.repeat):
+        first = args.caller if args.caller != "alt" else ("A" if i % 2 == 0 else "B")
+        other = "B" if first == "A" else "A"
+        print(f"{ts()} --- session {i + 1}/{args.repeat}: {first} calls {other}", flush=True)
+        results.append(session(tnc[first], tnc[other], args.file_bytes))
+    ok = ok and all(results)
+    print(f"{ts()} RESULT: {'PASS' if ok else 'FAIL'} ({sum(results)}/{len(results)} sessions passed)", flush=True)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
