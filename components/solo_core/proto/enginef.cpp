@@ -514,13 +514,13 @@ EncodedBurst encode_data_burst(int rung, std::span<const std::uint8_t> data, std
     }
     std::vector<std::vector<std::uint8_t>> coded;
     coded.reserve(static_cast<std::size_t>(1 + n_cw));
-    coded.push_back(codes::encode(c_ctl, ctl_pl, 0, 0, 0));
+    coded.push_back(codes::encode(c_ctl, ctl_pl, 0, crc_mask, 0));
 
     const int pb = c_dat.payload_bytes;
     for (int i = 0; i < n_cw; ++i) {
         std::vector<std::uint8_t> ch;
         fill_cw(ch, pb, i);
-        coded.push_back(codes::encode(c_dat, ch, 0, 0, i + 1));
+        coded.push_back(codes::encode(c_dat, ch, 0, crc_mask, i + 1));
     }
     return {cpm_raw_f(*sp, coded, cap), &g, nullptr};
 }
@@ -3170,9 +3170,18 @@ private:
                 : static_cast<std::uint16_t>(0);
             merge_ack(wire_peer_ack, peer_mask);
 
-            const std::size_t data_len = static_cast<std::size_t>(payloads[i][static_cast<std::size_t>(hdr_b - 2)]) |
-                                         (static_cast<std::size_t>(payloads[i][static_cast<std::size_t>(hdr_b - 1)]) << 8);
-            const std::size_t avail = payloads[i].size() - static_cast<std::size_t>(hdr_b);
+            const std::uint16_t raw_len = static_cast<std::uint16_t>(
+                payloads[i][static_cast<std::size_t>(hdr_b - 2)] |
+                (payloads[i][static_cast<std::size_t>(hdr_b - 1)] << 8));
+            std::size_t payload_start = static_cast<std::size_t>(hdr_b);
+            if ((raw_len & 0x8000U) != 0U && payload_start < payloads[i].size()) {
+                const std::size_t cap_len = payloads[i][payload_start];
+                if (payload_start + 1U + cap_len <= payloads[i].size()) {
+                    payload_start += 1U + cap_len;
+                }
+            }
+            const std::size_t data_len = static_cast<std::size_t>(raw_len & 0x7FFFU);
+            const std::size_t avail = (payload_start <= payloads[i].size()) ? (payloads[i].size() - payload_start) : 0U;
             const std::size_t keep = std::min(data_len, avail);
             if (keep > 0) {
                 any_data_cw = true;
@@ -3181,8 +3190,8 @@ private:
                     const std::size_t clip = (tx_off < rx_delivered_) ? static_cast<std::size_t>(rx_delivered_ - tx_off) : 0U;
                     const std::uint64_t seg_off = tx_off + clip;
                     std::vector<std::uint8_t> seg(
-                        payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + clip),
-                        payloads[i].begin() + static_cast<std::ptrdiff_t>(hdr_b + keep));
+                        payloads[i].begin() + static_cast<std::ptrdiff_t>(payload_start + clip),
+                        payloads[i].begin() + static_cast<std::ptrdiff_t>(payload_start + keep));
                     auto it = rx_ooo_.find(seg_off);
                     if (it == rx_ooo_.end() || seg.size() > it->second.size()) rx_ooo_[seg_off] = std::move(seg);
                 }
@@ -3445,7 +3454,7 @@ private:
         if (!d.gf.p) {
             const auto& sv = d.r.soft[static_cast<std::size_t>(d.r.n_ctl_slots + j)];
             d.gf.p = std::make_unique<GfPaced>(gf_graph(c_dat));
-            d.gf.p->start(sv, d.for_bcast ? BCAST_CRC_MASK : 0U, j + 1);
+            d.gf.p->start(sv, d.for_bcast ? BCAST_CRC_MASK : (session_key_ & 0xFFFFU), j + 1);
             if (offload_worker() && knobs().gf_offload.load(std::memory_order_relaxed))
                 d.gf.id = offload_worker()->try_start([](void* g) { return static_cast<GfPaced*>(g)->step(GF_EDGES); },
                                                       d.gf.p.get());
@@ -3482,7 +3491,7 @@ private:
                 const auto cdec = codes::decode_many(c_ctl, cmf, {}, cidx)[0];
                 if (cdec.ok && !cdec.data.empty()) {
                     if ((cdec.data[0] & 0x80U) == 0U) {
-                        return false;  // session burst from another pair, not broadcast
+                        return false;  // unkeyed session burst, not broadcast
                     }
                     if (cdec.data.size() > 1U) {
                         ctl_hdr.assign(cdec.data.begin() + 1, cdec.data.end());
@@ -3502,8 +3511,9 @@ private:
                 const auto& csv = done.r.soft[0];
                 Mat<float> cmf(1, csv.size());
                 for (std::size_t k = 0; k < csv.size(); ++k) cmf[0][k] = static_cast<float>(csv[k]);
+                const std::array<std::uint32_t, 1> cmask = {session_key_ & 0xFFFFU};
                 const std::array<int, 1> cidx = {0};
-                const auto cdec = codes::decode_many(c_ctl, cmf, {}, cidx)[0];
+                const auto cdec = codes::decode_many(c_ctl, cmf, cmask, cidx)[0];
                 if (cdec.ok && cdec.data.size() >= 5) {
                     const std::uint16_t pack = static_cast<std::uint16_t>(cdec.data[1] | (cdec.data[2] << 8));
                     const std::uint16_t pmask = static_cast<std::uint16_t>(cdec.data[3] | (cdec.data[4] << 8));
